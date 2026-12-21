@@ -162,6 +162,7 @@ export type AgentConfiguration = {
   cell_interrupt_checks?: number
   cell_memory_bytes?: number
   cell_yield_ms?: number
+  loop_guard?: boolean
   claude_hooks?: { before: boolean; lifecycle: readonly ClaudeLifecycleEvent['hook_event_name'][] }
   claude_orchestration?: ClaudeOrchestration
   codex_orchestration?: CodexOrchestration
@@ -252,7 +253,10 @@ export type ModelEntry = {
   auto_compact_token_limit: number | null
 }
 
-export type ModelCatalog = { harnesses: { id: ModelProvider; models: ModelEntry[] }[] }
+export type ModelCatalog = {
+  loop_guard?: boolean
+  harnesses: { id: ModelProvider; models: ModelEntry[] }[]
+}
 
 export const running: unique symbol = Symbol.for('nanocode.tool.running')
 
@@ -783,7 +787,27 @@ export type ChildHost = {
   wait(session_id: string, request_id: string): Promise<ChildTurn>
 }
 
+export type GuardEvent =
+  | { event: 'turn_start' }
+  | { event: 'resume' }
+  | { event: 'before_tool'; call_id: string; name: string; input: string }
+  | { event: 'turn_stop'; message: string }
+
+export type GuardInvocation = {
+  session_id: string
+  root_session_id: string
+  turn_id: string
+  event: GuardEvent
+}
+
+export type GuardDecision =
+  | { decision: 'continue'; context: readonly string[] }
+  | { decision: 'block'; reason: string }
+
+export type LoopGuard = (invocation: GuardInvocation, signal: AbortSignal) => Promise<GuardDecision>
+
 export type RuntimeOptions = {
+  loopGuard?: LoopGuard
   claudeHooks?: ClaudeHooks
   instructions?: string
   children?: ChildHost

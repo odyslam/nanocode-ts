@@ -9,6 +9,7 @@ mod cells;
 mod children;
 mod events;
 mod gates;
+mod guard;
 #[cfg(feature = "front")]
 mod hand;
 #[cfg(feature = "heap-count")]
@@ -383,6 +384,8 @@ struct Configuration {
     claude_orchestration: ClaudeOrchestration,
     #[serde(default)]
     claude_hooks: Option<Box<RawValue>>,
+    #[serde(default)]
+    loop_guard: bool,
     #[serde(default)]
     deadline: Option<Box<RawValue>>,
     #[serde(default)]
@@ -1734,6 +1737,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     };
     let parsed_environment: Option<Environment> =
         parse_raw_opt(config.environment.take()).map_err(configuration)?;
+    #[cfg(any(feature = "antigravity", feature = "pi"))]
+    let project_instructions = parsed_environment
+        .as_ref()
+        .and_then(|environment| environment.project_instructions.clone());
     #[cfg(feature = "codex")]
     let codex_environment = resolve(match &parsed_environment {
         Some(environment) => Some(environment.clone()),
@@ -1785,6 +1792,18 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if claude.is_some() {
         return Err(configuration("this module was built without the claude provider"));
     }
+    #[cfg(feature = "antigravity")]
+    let antigravity_instructions = antigravity.as_ref().map(|endpoint| {
+        [
+            endpoint.instructions.as_deref(),
+            project_instructions.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    });
     #[cfg(feature = "antigravity")]
     let antigravity = antigravity
         .map(|endpoint| {
@@ -2215,6 +2234,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let mut builder = Nanocode::builder();
     #[cfg(nanocode_codex_only)]
     let mut builder = nanocode::Runtime::<nanocode::CodexDefaults>::builder();
+    if config.loop_guard {
+        builder = builder.loop_guard(Arc::new(guard::Guard));
+    }
     if BLOB_THRESHOLD.get().is_some() {
         builder = builder.images(
             nanocode::ImageHistory::default().with_blob_store(Arc::new(store::WorkerBlobs)),
@@ -2229,6 +2251,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
         )?;
         builder = builder.google(harness).tools(tools);
+        if let Some(instructions) = antigravity_instructions.filter(|text| !text.is_empty()) {
+            builder = builder.model_instructions(
+                nanocode::antigravity::AntigravityHarness::selection(model.as_str()),
+                instructions,
+            );
+        }
     }
     #[cfg(feature = "pi")]
     if let Some(root) = pi_endpoint {
@@ -2284,7 +2312,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         if let Some(workspace_root) = config.workspace.as_deref() {
             harness = harness.workspace(workspace_root);
         }
-        let application = instructions(root.instructions.as_deref());
+        let application = [root.instructions.as_deref(), project_instructions.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if !application.trim().is_empty() {
             harness = harness.instructions(application);
         }
@@ -2966,7 +2999,9 @@ fn models() -> Value {
     let harnesses = json!({"harnesses": [{"id": "codex", "models": codex}]});
     #[cfg(not(feature = "codex"))]
     let harnesses = json!({"harnesses": [{"id": "claude", "models": claude}]});
-    harnesses
+    let mut catalog = harnesses;
+    catalog["loop_guard"] = json!(true);
+    catalog
 }
 
 #[derive(Deserialize)]

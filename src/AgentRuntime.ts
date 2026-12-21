@@ -2386,6 +2386,15 @@ async function create(
         return state.options.cells.execute(request, id)
       }
       switch (request.op) {
+        case 'loop_guard': {
+          const guard = state.options.loopGuard
+          if (!guard) throw new Error('loop guard is not configured')
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          const result = await guard(request.invocation, controller.signal)
+          controller.signal.throwIfAborted()
+          return result
+        }
         case 'claude_lifecycle': {
           const hook = state.options.claudeHooks?.lifecycle
           if (!hook || !hook.events.includes(request.invocation.hook_event_name))
@@ -4057,7 +4066,14 @@ async function create(
       if (state.opened || self.closed) throw new Error('agent runtime cannot be opened again')
       if (options.claudeHooks && (config.provider ?? 'claude') !== 'claude')
         throw new Error('Claude hooks require the Claude harness')
+      if (config.loop_guard && !options.loopGuard)
+        throw new Error('loop guard callback is not configured')
       state.opened = true
+      if (options.loopGuard) {
+        const catalog = await self.modelCatalog()
+        if (catalog.loop_guard !== true)
+          throw new Error('WASM module lacks native loop guard support')
+      }
       state.options = {
         ...options,
         dispatch: Mcp.defer(options.dispatch, config.mcp_servers, options.mcp),
@@ -4077,6 +4093,7 @@ async function create(
       const provider = config.provider ?? 'claude'
       const resumable =
         options.claudeHooks === undefined &&
+        options.loopGuard === undefined &&
         hostOptions.resume === true &&
         hostOptions.gate_shard === undefined &&
         provider === 'claude' &&
@@ -4089,6 +4106,7 @@ async function create(
         !config.mcp_servers?.length
       const buildInit = (resolvedConfig: Contracts.AgentConfiguration) => ({
         ...resolvedConfig,
+        loop_guard: options.loopGuard !== undefined,
         claude_hooks: options.claudeHooks
           ? {
               before: options.claudeHooks.before !== undefined,

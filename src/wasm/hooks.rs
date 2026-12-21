@@ -1,6 +1,6 @@
 use nanocode::claude::{
-    ClaudeHookFuture, ClaudeLifecycleDecision, ClaudeLifecycleEvent, ClaudeLifecycleInvocation,
-    ClaudeLifecycleOutcome, ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation,
+    ClaudeHookFuture, ClaudeLifecycleEvent, ClaudeLifecycleInvocation, ClaudeLifecycleOutcome,
+    ClaudeToolDecision, ClaudeToolHooks, ClaudeToolInvocation,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -113,19 +113,12 @@ impl ClaudeToolHooks for Hooks {
         invocation: &'a ClaudeLifecycleInvocation,
     ) -> ClaudeHookFuture<'a, Result<ClaudeLifecycleOutcome, String>> {
         Box::pin(async move {
-            let outcome = call(&Lifecycle {
+            call(&Lifecycle {
                 op: "claude_lifecycle",
                 invocation,
                 root_session_id: &invocation.root_session_id,
             })
-            .await;
-            match outcome {
-                Err(error) if invocation.event.can_block() => Ok(ClaudeLifecycleOutcome {
-                    decision: ClaudeLifecycleDecision::Block(error),
-                    ..ClaudeLifecycleOutcome::default()
-                }),
-                result => result,
-            }
+            .await
         })
     }
 

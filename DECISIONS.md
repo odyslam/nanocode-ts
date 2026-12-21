@@ -541,3 +541,11 @@
 Validation used Rust 1.97.1, Node 26.13.0 and SDK revision `7bd9f40404ad885a810f05a20edc8c68330a18bc`. Commands: `npm run check:types`, `npm run build:ts`, `cargo clippy --locked --offline --all-targets -- -D warnings`, and offline WASM builds with `--no-default-features --features front-claude`, in dev and front profiles. Local harnesses under `output/hooks/` exercised actual native inference: fresh context, input replacement, tool denial, callback failures, invalid replies, Stop continuation, cancellation, and remote Code Mode denial. Removing the binding made the positive harness fail. Adapter checks covered current grants and late cancellation. No live provider ran.
 
 The focused WASM Clippy command with `-D warnings` reports six existing findings in `branch.rs`, `bridge.rs`, `host_cells.rs` and `wasm.rs`. The unchanged base reports the same findings. This change does not claim a full release build, deployment, or arbitrary mid-flight crash acceptance.
+
+## 2026-12-20: Rust lifecycle failure ownership
+
+The Rust SDK now owns lifecycle failure and interrupted-outcome decisions. The WASM hook adapter forwards decoded replies or errors without converting them to decisions. TypeScript only marshals callbacks and selects a module that supports them. Organizational prompts, memory and authorization remain host policy.
+
+The SDK pin includes blocking failure decisions for UserPromptSubmit, PreCompact, Stop and SubagentStop. Observational events retain diagnostics. Completed receipts replay without callback dispatch. Interrupted callbacks report unknown outcomes without repetition. No callback API, prompt text or persistence format changed. No new dependency was added.
+
+Validation uses Rust 1.97.1 and Node 26.13.0. Offline front-claude builds, native Clippy, npm run check:types and npm run build:ts passed. Local inference fixtures cover fresh context, input replacement, completion continuation, failure and malformed replies, cancellation, remote tool denial and current Cloudflare authority. The SDK's seeded lifecycle fixture produces identical native and WASM outcomes, including interrupted callbacks and receipt replay. No live provider or deployment ran.

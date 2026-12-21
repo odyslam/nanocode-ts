@@ -162,6 +162,7 @@ export type AgentConfiguration = {
   cell_interrupt_checks?: number
   cell_memory_bytes?: number
   cell_yield_ms?: number
+  claude_hooks?: { before: boolean; lifecycle: readonly ClaudeLifecycleEvent['hook_event_name'][] }
   claude_orchestration?: ClaudeOrchestration
   codex_orchestration?: CodexOrchestration
   deadline?: Deadline
@@ -272,6 +273,62 @@ export type ToolCallContext = {
   instruction_revision: number | null
   origin: string | null
   subagent: Subagent | null
+}
+
+export type ClaudeLifecycleEvent =
+  | { hook_event_name: 'PostCompact'; trigger: string; compact_summary: string }
+  | { hook_event_name: 'PreCompact'; trigger: string; custom_instructions: string }
+  | { hook_event_name: 'SessionEnd'; reason: string }
+  | { hook_event_name: 'SessionStart'; source: string }
+  | { hook_event_name: 'Stop'; stop_hook_active: boolean; last_assistant_message: string }
+  | { hook_event_name: 'StopFailure'; error: string; error_details: string }
+  | { hook_event_name: 'SubagentStart'; agent_id: string; agent_type: string }
+  | {
+      hook_event_name: 'SubagentStop'
+      agent_id: string
+      agent_type: string
+      stop_hook_active: boolean
+      last_assistant_message: string
+    }
+  | { hook_event_name: 'UserPromptSubmit'; prompt: string }
+
+export type ClaudeLifecycleInvocation = ClaudeLifecycleEvent & {
+  event_id: string
+  instruction_revision: number | null
+  model: string
+  session_id: string
+  turn_id: string
+}
+
+export type ClaudeLifecycleCall = {
+  invocation: ClaudeLifecycleInvocation
+  root_session_id: string
+}
+
+export type ClaudeLifecycleOutcome = {
+  additional_context: readonly string[]
+  decision: 'Continue' | { Block: string } | { Stop: string }
+  diagnostics: readonly string[]
+}
+
+export type ClaudeBeforeTool = {
+  context: ToolCallContext
+  input: unknown
+  name: string
+  root_session_id: string
+}
+
+export type ClaudeToolDecision =
+  | { decision: 'allow' }
+  | { decision: 'deny'; reason: string }
+  | { decision: 'update_input'; input: unknown }
+
+export type ClaudeHooks = {
+  before?(call: ClaudeBeforeTool, signal: AbortSignal): Promise<ClaudeToolDecision>
+  lifecycle?: {
+    call(call: ClaudeLifecycleCall, signal: AbortSignal): Promise<ClaudeLifecycleOutcome>
+    events: readonly ClaudeLifecycleEvent['hook_event_name'][]
+  }
 }
 
 export type Subagent = {
@@ -727,6 +784,7 @@ export type ChildHost = {
 }
 
 export type RuntimeOptions = {
+  claudeHooks?: ClaudeHooks
   instructions?: string
   children?: ChildHost
   childSubagent?(session_id: string): Promise<Subagent | null>

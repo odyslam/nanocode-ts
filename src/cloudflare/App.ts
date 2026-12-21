@@ -191,6 +191,11 @@ export type PrivateBinding = {
   fetch(request: Request): Promise<Response>
 }
 
+export type HostClaudeHook<T> = T & {
+  authority: SessionAuthority
+  grant?: unknown
+}
+
 export type HostToolCall = {
   authority: SessionAuthority
   context: Contracts.ToolCallContext
@@ -3875,6 +3880,21 @@ export declare namespace create {
     cells?: HostCells.Cells | ((env: E) => HostCells.Cells | undefined)
     cellYieldMs?: number
     chaos?: boolean
+    claudeHooks?: {
+      before?(
+        call: HostClaudeHook<Contracts.ClaudeBeforeTool>,
+        env: E,
+        signal: AbortSignal,
+      ): Promise<Contracts.ClaudeToolDecision>
+      lifecycle?: {
+        call(
+          call: HostClaudeHook<Contracts.ClaudeLifecycleCall>,
+          env: E,
+          signal: AbortSignal,
+        ): Promise<Contracts.ClaudeLifecycleOutcome>
+        events: readonly Contracts.ClaudeLifecycleEvent['hook_event_name'][]
+      }
+    }
     codeMode?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
     }

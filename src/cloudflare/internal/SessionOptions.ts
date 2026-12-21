@@ -444,6 +444,53 @@ export function runtime<E extends App.Env>(
           childSubagent: () => host.parent.subagent(),
         }
       : {}),
+    ...(app.claudeHooks
+      ? {
+          claudeHooks: {
+            ...(app.claudeHooks.before
+              ? {
+                  before: async (call: Contracts.ClaudeBeforeTool, signal: AbortSignal) => {
+                    if (host.blocked()) throw new Error('request authority stopped')
+                    await host.durable()
+                    if (host.blocked()) throw new Error('request authority stopped')
+                    const combined = combineSignals(signal, host.signal?.())
+                    combined.throwIfAborted()
+                    const result = await app.claudeHooks!.before!(
+                      { ...call, authority, grant: host.grant() },
+                      env,
+                      combined,
+                    )
+                    combined.throwIfAborted()
+                    if (host.blocked()) throw new Error('request authority stopped')
+                    return result
+                  },
+                }
+              : {}),
+            ...(app.claudeHooks.lifecycle
+              ? {
+                  lifecycle: {
+                    call: async (call: Contracts.ClaudeLifecycleCall, signal: AbortSignal) => {
+                      if (host.blocked()) throw new Error('request authority stopped')
+                      await host.durable()
+                      if (host.blocked()) throw new Error('request authority stopped')
+                      const combined = combineSignals(signal, host.signal?.())
+                      combined.throwIfAborted()
+                      const result = await app.claudeHooks!.lifecycle!.call(
+                        { ...call, authority, grant: host.grant() },
+                        env,
+                        combined,
+                      )
+                      combined.throwIfAborted()
+                      if (host.blocked()) throw new Error('request authority stopped')
+                      return result
+                    },
+                    events: app.claudeHooks.lifecycle.events,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
     tools: app.tools && {
       call: async (name, input, signal, context) => {
         if (host.blocked()) throw new Error('request authority stopped')

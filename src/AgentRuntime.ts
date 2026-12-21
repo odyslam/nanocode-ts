@@ -2386,6 +2386,36 @@ async function create(
         return state.options.cells.execute(request, id)
       }
       switch (request.op) {
+        case 'claude_lifecycle': {
+          const hook = state.options.claudeHooks?.lifecycle
+          if (!hook || !hook.events.includes(request.invocation.hook_event_name))
+            throw new Error('Claude lifecycle hook is not configured')
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          const result = await hook.call(
+            { invocation: request.invocation, root_session_id: request.root_session_id },
+            controller.signal,
+          )
+          controller.signal.throwIfAborted()
+          return result
+        }
+        case 'claude_before_tool': {
+          const hook = state.options.claudeHooks?.before
+          if (!hook) throw new Error('Claude before-tool hook is not configured')
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          const result = await hook(
+            {
+              context: request.context,
+              input: request.input,
+              name: request.name,
+              root_session_id: request.root_session_id,
+            },
+            controller.signal,
+          )
+          controller.signal.throwIfAborted()
+          return result
+        }
         case 'hand_send': {
           state.options.handSend?.(request.text, request.connection)
           return null
@@ -4025,6 +4055,8 @@ async function create(
       options: Contracts.RuntimeOptions,
     ): Promise<void> {
       if (state.opened || self.closed) throw new Error('agent runtime cannot be opened again')
+      if (options.claudeHooks && (config.provider ?? 'claude') !== 'claude')
+        throw new Error('Claude hooks require the Claude harness')
       state.opened = true
       state.options = {
         ...options,
@@ -4044,6 +4076,7 @@ async function create(
       state.subscription = config.subscription
       const provider = config.provider ?? 'claude'
       const resumable =
+        options.claudeHooks === undefined &&
         hostOptions.resume === true &&
         hostOptions.gate_shard === undefined &&
         provider === 'claude' &&
@@ -4056,6 +4089,12 @@ async function create(
         !config.mcp_servers?.length
       const buildInit = (resolvedConfig: Contracts.AgentConfiguration) => ({
         ...resolvedConfig,
+        claude_hooks: options.claudeHooks
+          ? {
+              before: options.claudeHooks.before !== undefined,
+              lifecycle: options.claudeHooks.lifecycle?.events ?? [],
+            }
+          : undefined,
         runtime_id: state.runtimeId,
         started_ms: state.started,
         provider,

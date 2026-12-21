@@ -15,6 +15,8 @@ mod hand;
 mod heap;
 #[cfg(feature = "code-mode")]
 mod host_cells;
+#[cfg(not(nanocode_codex_only))]
+mod hooks;
 mod logs;
 #[cfg(not(nanocode_gates_only))]
 mod mcp;
@@ -379,6 +381,8 @@ struct Configuration {
     cell_yield_ms: Option<u64>,
     #[serde(default)]
     claude_orchestration: ClaudeOrchestration,
+    #[serde(default)]
+    claude_hooks: Option<Box<RawValue>>,
     #[serde(default)]
     deadline: Option<Box<RawValue>>,
     #[serde(default)]
@@ -1131,6 +1135,7 @@ fn claude_harness(
     escalation: Option<nanocode::claude::Escalation>,
     tool_result_tokens: Option<std::num::NonZeroU64>,
     instructions: &dyn Fn(Option<&str>) -> String,
+    hooks: Option<Arc<hooks::Hooks>>,
 ) -> (ClaudeHarness, ClaudeClient) {
     let is_openai = is_openai_model(model);
     let wire_transport = if is_openai {
@@ -1230,6 +1235,9 @@ fn claude_harness(
         }
         if let Some(environment) = &environment {
             claude = claude.environment(environment.clone());
+        }
+        if let Some(hooks) = &hooks {
+            claude = claude.tool_hooks(hooks.clone());
         }
         Ok(match max_tokens {
             Some(max_tokens) => claude.max_tokens(max_tokens),
@@ -1807,6 +1815,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         Provider::Pi => ClaudeModel::Opus55.as_str(),
     };
     #[cfg(not(nanocode_codex_only))]
+    let hooks = parse_raw_opt::<hooks::Hooks>(config.claude_hooks.take())
+        .map_err(configuration)?
+        .map(Arc::new);
+    #[cfg(not(nanocode_codex_only))]
     let claude = claude.map(|endpoint| {
         let (harness, client) = claude_harness(
             endpoint,
@@ -1851,6 +1863,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             escalation,
             config.tool_result_tokens,
             &instructions,
+            hooks,
         );
         let harness = harness.headless(config.headless).codesign(config.codesign);
         match deadline {

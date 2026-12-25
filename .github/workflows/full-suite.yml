@@ -79,7 +79,7 @@ jobs:
           path: nanocodex
           persist-credentials: false
           ref: ${{ steps.source.outputs.sdk }}
-          repository: nanocodexyz/nanocode
+          repository: ${{ github.repository_owner }}/nanocode
       - name: Acquire dependencies and toolchain
         run: |
           set -euo pipefail

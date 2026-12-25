@@ -1,3 +1,4 @@
+import * as Base64 from '../../internal/Base64.ts'
 import { FsError, normalize, type FileSystem, type NewFile } from '../FileSystem.ts'
 
 export async function mkdirs(fs: FileSystem, path: string): Promise<void> {
@@ -156,19 +157,11 @@ export function encode(text: string): Uint8Array {
 }
 
 export function toBase64(bytes: Uint8Array): string {
-  if (codec) return codec.toBase64(bytes)
-  let binary = ''
-  for (let i = 0; i < bytes.length; i += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  return btoa(binary)
+  return codec ? codec.toBase64(bytes) : Base64.encode(bytes)
 }
 
 export function fromBase64(text: string): Uint8Array {
-  if (codec) return codec.fromBase64(text)
-  const binary = atob(text)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
+  return codec ? codec.fromBase64(text) : Base64.decode(text)
 }
 
 export function byteLength(text: string): number {

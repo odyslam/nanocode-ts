@@ -136,9 +136,14 @@ export async function send(
     }
   }
 
-  const attempt = async (known: Plans.Injection | undefined) => {
+  const attempt = async (known: Plans.Injection | undefined, retry = false) => {
     if (!known) {
       const injection = await inject()
+      if (options.beforeDispatch) {
+        options.signal?.throwIfAborted()
+        await options.beforeDispatch({ retry, signal: options.signal })
+        options.signal?.throwIfAborted()
+      }
       return { response: await dispatch(injection, options.signal), injection }
     }
     const checked = new AbortController()
@@ -158,7 +163,7 @@ export async function send(
     return { response: await responding, injection: known }
   }
 
-  const known = options.remembered?.injection
+  const known = options.beforeDispatch ? undefined : options.remembered?.injection
   const first = await attempt(
     known && (known.expires_at === undefined || known.expires_at > Http.now()) ? known : undefined,
   )
@@ -166,13 +171,14 @@ export async function send(
 
   await first.response.body?.cancel().catch(() => undefined)
   await account.rejected(request.provider, { generation: first.injection.generation })
-  return guard((await attempt(undefined)).response)
+  return guard((await attempt(undefined, true)).response)
 }
 
 export declare namespace send {
   type Options = {
     /** `fetch` of the model request. Defaults to the global `fetch`. */
     fetch?: Http.Fetch | undefined
+    beforeDispatch?(attempt: { retry: boolean; signal: AbortSignal | undefined }): Promise<void>
     remembered?: Remembered | undefined
     /** Signal that cancels the request. */
     signal?: AbortSignal | undefined

@@ -1,9 +1,11 @@
+import * as Base64 from './internal/Base64.ts'
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
 import * as InstructionsCache from './internal/InstructionsCache.ts'
 import * as Remote from './Remote.ts'
 import * as Published from './internal/Published.ts'
 import * as Resume from './internal/Resume.ts'
+import * as Usage from './internal/Usage.ts'
 import * as Utf8 from './internal/Utf8.ts'
 import * as WasmModule from './internal/WasmModule.ts'
 import * as Timing from './Timing.ts'
@@ -2244,8 +2246,12 @@ async function create(
               prepared = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
             } else if (typeof cell === 'string') {
               prepared = Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            } else if (typeof cell === 'number') {
+              prepared = String(cell)
             } else {
-              throw new Error('SQL host returned a value that is neither text, bytes nor null')
+              throw new Error(
+                'SQL host returned a value that is neither text, number, bytes nor null',
+              )
             }
             cells.push(prepared)
             if (prepared !== null) length += prepared.length
@@ -3246,8 +3252,12 @@ async function create(
               prepared = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
             } else if (typeof cell === 'string') {
               prepared = Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            } else if (typeof cell === 'number') {
+              prepared = String(cell)
             } else {
-              throw new Error('SQL host returned a value that is neither text, bytes nor null')
+              throw new Error(
+                'SQL host returned a value that is neither text, number, bytes nor null',
+              )
             }
             cells.push(prepared)
             if (prepared !== null) length += prepared.length
@@ -3428,6 +3438,7 @@ async function create(
     async speculate(
       cold: Cold,
       input: {
+        files?: Contracts.PromptFile[]
         images?: string[]
         instruction_revision?: number
         prompt: string
@@ -3438,7 +3449,8 @@ async function create(
       const dispatch = state.options.dispatch
       const engine = state.resumeEngine ?? state.engine
       const resend = hostOptions.log_retained_turns
-      if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
+      if (!dispatch || !engine.resume || resend === undefined) return
+      if (input.images?.length || input.files?.length) return
       if (input.instruction_revision !== undefined) return
       const started = performance.now()
       const rendered = (() => {
@@ -4242,6 +4254,7 @@ async function create(
         request_id: string
         prompt: string
         images?: string[]
+        files?: Contracts.PromptFile[]
         hand?: string
         instruction_revision?: number
         metadata: unknown
@@ -4489,8 +4502,9 @@ async function create(
       let result: Contracts.Driven
       try {
         result = (await internal.command('drive', { next })) as Contracts.Driven
-      } catch {
-        result = { retry: true }
+      } catch (error) {
+        await self.dispose().catch(() => undefined)
+        throw error
       }
       const status = result.finished?.report.status
       if (status === 'completed') state.counters.completed++
@@ -4587,25 +4601,35 @@ async function create(
 
     subagents: {
       async agents(): Promise<Contracts.AgentDirectoryEntry[]> {
-        return (await internal.command('agents', {})) as Contracts.AgentDirectoryEntry[]
+        return ((await internal.command('agents', {})) as Usage.AgentDirectoryEntry[]).map(
+          Usage.agent,
+        )
       },
 
       async agentsPage(options: {
         after?: number | undefined
         limit: number
       }): Promise<Contracts.AgentDirectoryPage> {
-        return (await internal.command('agents_page', {
+        const page = (await internal.command('agents_page', {
           after_agent_id: options.after,
           limit: options.limit,
-        })) as Contracts.AgentDirectoryPage
+        })) as Omit<Contracts.AgentDirectoryPage, 'agents'> & {
+          agents: Usage.AgentDirectoryEntry[]
+        }
+
+        return { ...page, agents: page.agents.map(Usage.agent) }
       },
 
       async close(agent_id: number): Promise<Contracts.AgentSummary[]> {
-        return (await internal.command('close', { agent_id })) as Contracts.AgentSummary[]
+        return ((await internal.command('close', { agent_id })) as Usage.AgentSummary[]).map(
+          Usage.agent,
+        )
       },
 
       async interrupt(agent_id: number): Promise<Contracts.AgentSummary[]> {
-        return (await internal.command('interrupt', { agent_id })) as Contracts.AgentSummary[]
+        return ((await internal.command('interrupt', { agent_id })) as Usage.AgentSummary[]).map(
+          Usage.agent,
+        )
       },
 
       async sendUserMessage(
@@ -4633,10 +4657,12 @@ async function create(
         agent_id: number,
         budget_usd: number | null,
       ): Promise<Contracts.AgentSummary> {
-        return (await internal.command('set_budget', {
-          agent_id,
-          budget_usd,
-        })) as Contracts.AgentSummary
+        return Usage.agent(
+          (await internal.command('set_budget', {
+            agent_id,
+            budget_usd,
+          })) as Usage.AgentSummary,
+        )
       },
     },
 
@@ -5017,7 +5043,7 @@ async function shellBytes(
       result.stderr.trim() || command.split(' ')[0] + ' exited with ' + result.exit_code,
     )
   return {
-    bytes: Uint8Array.from(atob(result.stdout.trim()), (character) => character.charCodeAt(0)),
+    bytes: Base64.decode(result.stdout.trim()),
     truncated: result.truncated,
   }
 }
@@ -5033,8 +5059,7 @@ export async function readBytes(
   )
   if (whole.exit_code !== 0)
     throw new Error(whole.stderr.trim() || 'base64 exited with ' + whole.exit_code)
-  if (!whole.truncated)
-    return Uint8Array.from(atob(whole.stdout.trim()), (character) => character.charCodeAt(0))
+  if (!whole.truncated) return Base64.decode(whole.stdout.trim())
   const size = await workspace.run(
     { command: 'wc -c < ' + shellQuote(path), cwd: '/', timeout_ms: null },
     new AbortController().signal,
@@ -5065,9 +5090,6 @@ export async function writeBytes(
   append: boolean,
 ): Promise<void> {
   if (workspace.writeBytes) return workspace.writeBytes(path, data, append)
-  let encoded = ''
-  for (let index = 0; index < data.length; index += 0x8000)
-    encoded += String.fromCharCode(...data.subarray(index, index + 0x8000))
   const result = await workspace.run(
     {
       command:
@@ -5079,7 +5101,7 @@ export async function writeBytes(
         shellQuote(path),
       cwd: '/',
       timeout_ms: null,
-      stdin: btoa(encoded),
+      stdin: Base64.encode(data),
     },
     new AbortController().signal,
   )

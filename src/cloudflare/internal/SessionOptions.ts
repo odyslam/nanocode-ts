@@ -154,6 +154,10 @@ export function config<E extends App.Env>(
     shell,
   } = options
   const wire = Contracts.wireProvider(provider, model)
+  const codex =
+    app.beforeModelDispatch && provider === 'codex' && descriptor.subscription
+      ? { ...codexOptions(descriptor), subscription_https: true }
+      : codexOptions(descriptor)
 
   return {
     scope,
@@ -169,7 +173,7 @@ export function config<E extends App.Env>(
     ...(descriptor.context_window === undefined
       ? {}
       : { auto_compact_window_tokens: descriptor.context_window }),
-    ...(codexOptions(descriptor) === undefined ? {} : { codex_options: codexOptions(descriptor) }),
+    ...(codex === undefined ? {} : { codex_options: codex }),
     subscription: descriptor.subscription,
     endpoint:
       provider === 'codex'
@@ -401,6 +405,27 @@ export function runtime<E extends App.Env>(
             : undefined))
 
   return {
+    ...(app.loopGuard
+      ? {
+          loopGuard: async (invocation, signal) => {
+            const combined = combineSignals(signal, host.signal?.())
+            const check = () => {
+              combined.throwIfAborted()
+              if (host.blocked()) throw new Error('request authority stopped')
+            }
+            check()
+            await host.durable()
+            check()
+            const decision = await app.loopGuard!(
+              { authority, grant: host.grant(), invocation },
+              env,
+              combined,
+            )
+            check()
+            return decision
+          },
+        }
+      : {}),
     ...(cells ? { cells } : {}),
     ...(shell ? { workspace: shell.workspace() } : {}),
     ...(descriptor.project_instructions && !child
@@ -666,6 +691,15 @@ export function runtime<E extends App.Env>(
             : descriptor.subscription,
         ...(descriptor.payer ? { payer: descriptor.payer } : {}),
       }
+      if (app.beforeModelDispatch) {
+        combinedSignal.throwIfAborted()
+        await host.durable()
+        if (host.blocked()) throw new Error('request authority stopped')
+        combinedSignal.throwIfAborted()
+        await app.beforeModelDispatch({ dispatch, grant: host.grant() }, env, combinedSignal)
+        combinedSignal.throwIfAborted()
+        if (host.blocked()) throw new Error('request authority stopped')
+      }
       host.modelStarted()
       const responding = host.egress().fetch(
         new Request('https://egress.internal/model', {
@@ -723,65 +757,69 @@ export function runtime<E extends App.Env>(
     },
     finishing: (id) => host.finishing(id),
     ...(host.sleep === undefined ? {} : { sleep: host.sleep }),
-    socket: {
-      open: async (request, signal, timing) => {
-        if (host.blocked()) throw new Error('request authority stopped')
-        const combinedSignal = combineSignals(signal, host.signal?.())
-        host.dispatched()
-        const spare =
-          host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
-        if (spare) {
-          host.dispatching()
-          return {
-            status: spare.status,
-            headers: spare.headers,
-            socket: spare.socket,
-            ...(spare.idle_ms === undefined ? {} : { idle_ms: spare.idle_ms }),
-            text: async () => '',
-          }
-        }
-        const handshake = host.egress().fetch(
-          new Request('https://egress.internal/socket', {
-            headers: {
-              upgrade: 'websocket',
-              'x-nanocode-socket': headerJson({
-                authority,
-                provider: request.provider,
-                endpoint: codexEndpoint + '/responses',
-                headers: request.headers,
-                origin: request.origin,
-                subagent: request.subagent,
-                subscription: descriptor.subscription,
-                ...(descriptor.payer ? { payer: descriptor.payer } : {}),
-              } satisfies App.SocketDispatch),
+    ...(app.beforeModelDispatch
+      ? {}
+      : {
+          socket: {
+            open: async (request, signal, timing) => {
+              if (host.blocked()) throw new Error('request authority stopped')
+              const combinedSignal = combineSignals(signal, host.signal?.())
+              host.dispatched()
+              const spare =
+                host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
+              if (spare) {
+                host.dispatching()
+                return {
+                  status: spare.status,
+                  headers: spare.headers,
+                  socket: spare.socket,
+                  ...(spare.idle_ms === undefined ? {} : { idle_ms: spare.idle_ms }),
+                  text: async () => '',
+                }
+              }
+              const handshake = host.egress().fetch(
+                new Request('https://egress.internal/socket', {
+                  headers: {
+                    upgrade: 'websocket',
+                    'x-nanocode-socket': headerJson({
+                      authority,
+                      provider: request.provider,
+                      endpoint: codexEndpoint + '/responses',
+                      headers: request.headers,
+                      origin: request.origin,
+                      subagent: request.subagent,
+                      subscription: descriptor.subscription,
+                      ...(descriptor.payer ? { payer: descriptor.payer } : {}),
+                    } satisfies App.SocketDispatch),
+                  },
+                }),
+              )
+              host.dispatching()
+              let response: Response
+              try {
+                response = await raced(handshake, combinedSignal)
+              } catch (error) {
+                if (combinedSignal.aborted) host.spares.park(request, handshake)
+                throw error
+              }
+              host.diagnostic(response.headers.get('x-nanocode-model-diagnostic'), timing)
+              const socket = response.status === 101 ? (response.webSocket ?? undefined) : undefined
+              socket?.accept()
+              return {
+                status: response.status,
+                headers: response.headers,
+                socket,
+                idle_ms: Number(response.headers.get('x-nanocode-stream-idle-ms')),
+                text: () => response.text(),
+              }
             },
-          }),
-        )
-        host.dispatching()
-        let response: Response
-        try {
-          response = await raced(handshake, combinedSignal)
-        } catch (error) {
-          if (combinedSignal.aborted) host.spares.park(request, handshake)
-          throw error
-        }
-        host.diagnostic(response.headers.get('x-nanocode-model-diagnostic'), timing)
-        const socket = response.status === 101 ? (response.webSocket ?? undefined) : undefined
-        socket?.accept()
-        return {
-          status: response.status,
-          headers: response.headers,
-          socket,
-          idle_ms: Number(response.headers.get('x-nanocode-stream-idle-ms')),
-          text: () => response.text(),
-        }
-      },
-      admit: async () => {
-        host.dispatching()
-        if (host.blocked()) throw new Error('request authority stopped')
-      },
-      release: (spare) => host.spares.keep(spare),
-    },
+            admit: async () => {
+              host.dispatching()
+              if (host.blocked()) throw new Error('request authority stopped')
+            },
+            release: (spare) => host.spares.keep(spare),
+          },
+        }),
   }
 }
 

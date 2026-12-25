@@ -77,6 +77,10 @@
       "types": "./dist/cloudflare/Sandbox.d.ts",
       "default": "./dist/cloudflare/Sandbox.js"
     },
+    "./cloudflare/session": {
+      "types": "./dist/cloudflare/Session.d.ts",
+      "default": "./dist/cloudflare/Session.js"
+    },
     "./cloudflare/transport": {
       "types": "./dist/cloudflare/Transport.d.ts",
       "default": "./dist/cloudflare/Transport.js"
@@ -148,6 +152,10 @@
     "./plans/cloudflare": {
       "types": "./dist/plans/cloudflare/index.d.ts",
       "default": "./dist/plans/cloudflare/index.js"
+    },
+    "./plans/cloudflare/egress": {
+      "types": "./dist/plans/cloudflare/Egress.d.ts",
+      "default": "./dist/plans/cloudflare/Egress.js"
     },
     "./plans/cloudflare/container": {
       "types": "./dist/plans/cloudflare/RelayContainer.d.ts",

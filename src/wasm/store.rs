@@ -430,7 +430,7 @@ impl Sql for GateWorker {
                         blob_count += 1;
                         single = Some(bytes);
                     }
-                    SqlParam::BytesArray(_) => {
+                    SqlParam::BytesArray(_) if !PG.get() => {
                         return Box::pin(std::future::ready(Err(StoreError::Backend(
                             "the worker SQL host binds no byte arrays".to_owned(),
                         ))));
@@ -472,7 +472,32 @@ impl Sql for GateWorker {
                                 req.extend_from_slice(&at.to_le_bytes());
                                 req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                             }
-                            SqlParam::BytesArray(_) => unreachable!(),
+                            SqlParam::BytesArray(values) => {
+                                const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+                                req.push(0);
+                                let length_at = req.len();
+                                req.extend_from_slice(&0u32.to_le_bytes());
+                                let start = req.len();
+                                req.push(b'{');
+
+                                for (index, bytes) in values.iter().enumerate() {
+                                    if index > 0 {
+                                        req.push(b',');
+                                    }
+
+                                    req.extend_from_slice(b"\"\\\\x");
+                                    for byte in *bytes {
+                                        req.push(DIGITS[usize::from(byte >> 4)]);
+                                        req.push(DIGITS[usize::from(byte & 0x0f)]);
+                                    }
+                                    req.push(b'"');
+                                }
+
+                                req.push(b'}');
+                                let length = (req.len() - start) as u32;
+                                req[length_at..start].copy_from_slice(&length.to_le_bytes());
+                            }
                         }
                     }
                 }

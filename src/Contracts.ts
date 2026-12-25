@@ -139,6 +139,7 @@ export type CodexOptions = {
   max_output_tokens?: number
   min_wait_ms?: number
   single_verification?: boolean
+  subscription_https?: boolean
   verification_requested?: boolean
 }
 
@@ -360,7 +361,7 @@ export type AgentSummary = {
   budget_usd?: number
   last_output?: unknown
   completion_revision?: number
-  usage?: Record<string, unknown>
+  usage?: AgentUsage
 }
 
 export type AgentDirectoryEntry = AgentSummary & {
@@ -384,9 +385,65 @@ export type MessageReceipt = {
   to_agent_id: number
 }
 
-export type SideAnswer = { text: string; usage: Record<string, unknown> | null }
+export type AgentUsage = {
+  cache_write_input_tokens: number
+  cached_input_tokens: number
+  completed_turns: number
+  cost_usd?: number
+  estimated_cost_turns?: number
+  hedge_input_tokens?: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_output_tokens: number
+  unpriced_turns?: number
+}
 
-export type TurnReport = Record<string, unknown> & { request_id: string; status: string }
+export type CostStatus =
+  | 'estimated_from_usage'
+  | 'other'
+  | 'reported_by_provider'
+  | 'unpriced'
+  | 'usage_not_reported'
+
+export type EstimatedUsdCost = {
+  cache_write_input_usd: string
+  cached_input_usd: string
+  input_usd: string
+  output_usd: string
+  service_tier: ServiceTier
+  usd: string
+}
+
+export type SideAnswer = { text: string; usage: TurnUsage | null }
+
+export type TurnReport = Record<string, unknown> & {
+  cost_usd?: number | null
+  ok?:
+    | false
+    | {
+        message?: string
+        model?: string
+        session_id?: string
+        usage?: TurnReportUsage | null
+      }
+  request_id: string
+  status: string
+}
+
+export type TurnReportUsage = Omit<TurnUsage, 'cost_status' | 'estimated_cost'> &
+  Partial<Pick<TurnUsage, 'cost_status' | 'estimated_cost'>>
+
+export type TurnUsage = {
+  cache_write_input_tokens: number
+  cached_input_tokens: number
+  cost_status: CostStatus
+  estimated_cost: EstimatedUsdCost | null
+  hedge_input_tokens?: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_output_tokens: number
+  total_tokens: number
+}
 
 export class HostFailureError extends Error {
   readonly kind: string
@@ -412,6 +469,8 @@ export type TurnView = {
   cancel_requested: boolean
   metadata: unknown
 }
+
+export type PromptFile = { file_data: string; filename?: string }
 
 export type Submitted =
   | { submitted: 'accepted' | 'existing' | 'conflict'; turn: TurnView }

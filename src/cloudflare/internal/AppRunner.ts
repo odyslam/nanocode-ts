@@ -47,7 +47,6 @@ import {
 } from './SessionOptions.ts'
 
 export type ReadMeta = {
-  active_cancelled?: boolean | undefined
   active_running?: boolean | undefined
   attached_hands: Lease.AttachedHand[]
   deleted?: true | undefined
@@ -55,8 +54,8 @@ export type ReadMeta = {
   has_subagent_events?: boolean | undefined
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
+  pending_steer?: boolean | undefined
   pending_turns: Lease.PendingTurn[]
-  recent_events?: Contracts.LogPage | undefined
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -140,7 +139,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
-    events?: { after: number; limit: number; max_bytes: number } | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -255,6 +253,7 @@ type ActiveDrive = {
   onCancel: (id: string) => void
   onEvict: () => void
   release: () => void
+  report?: Contracts.TurnReport
   requestId: string
   runtime: AgentRuntime.AgentRuntime
   steer: (steer: Lease.PendingSteer) => Promise<void>
@@ -409,6 +408,7 @@ type RunnerRef<E extends App.Env> = {
     | ((outcome: { producedOutput: boolean; stalled: boolean }) => void)
     | undefined
   pendingSteers: Lease.PendingSteer[]
+  observed?: ObservedTurn | undefined
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
   turnProgressObserver?: ((events: readonly Contracts.LoggedEvent[]) => void) | undefined
   releaseHands: () => void
@@ -487,6 +487,86 @@ async function countPriorModelCalls(
     if (!page.has_more || page.next_cursor <= cursor || page.next_cursor >= after) return counts
     cursor = page.next_cursor
   }
+}
+
+function fitsReport(text: string, limit: number): boolean {
+  return text.length * 3 <= limit || (text.length <= limit && encoder.encode(text).byteLength <= limit)
+}
+
+function emptyUsage() {
+  return {
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: 0,
+  }
+}
+
+type CallUsage = ReturnType<typeof emptyUsage>
+
+function addUsage(usage: CallUsage, payload: Record<string, unknown>): void {
+  const called = (payload.usage ?? {}) as {
+    input_tokens?: number
+    input_tokens_details?: { cache_write_tokens?: number; cached_tokens?: number }
+    output_tokens?: number
+    output_tokens_details?: { reasoning_tokens?: number }
+    total_tokens?: number
+  }
+  usage.input_tokens += called.input_tokens ?? 0
+  usage.cached_input_tokens += called.input_tokens_details?.cached_tokens ?? 0
+  usage.cache_write_input_tokens += called.input_tokens_details?.cache_write_tokens ?? 0
+  usage.output_tokens += called.output_tokens ?? 0
+  usage.reasoning_output_tokens += called.output_tokens_details?.reasoning_tokens ?? 0
+  usage.total_tokens += called.total_tokens ?? 0
+}
+
+function coversCalls(original: Contracts.TurnReportUsage, usage: CallUsage): boolean {
+  return (Object.keys(usage) as (keyof CallUsage)[]).every((key) => original[key] >= usage[key])
+}
+
+type ObservedTurn = {
+  first: number
+  last: number
+  message: boolean
+  model?: string
+  requestId: string
+  usage: CallUsage
+}
+
+function observeTurn(
+  current: ObservedTurn | undefined,
+  events: readonly Contracts.LoggedEvent[],
+): ObservedTurn | undefined {
+  for (const entry of events) {
+    if (!entry.request_id || entry.seq <= 0) return undefined
+    if (!current || current.requestId !== entry.request_id || current.last + 1 !== entry.seq) {
+      current = {
+        first: entry.seq,
+        last: entry.seq,
+        message: false,
+        requestId: entry.request_id,
+        usage: emptyUsage(),
+      }
+    }
+    current.last = entry.seq
+    const type = Published.agentType(entry)
+    if (type !== undefined && type !== 'model.call.completed' && type !== 'assistant.message')
+      continue
+    const outer = parseEventObject(entry.event)
+    if (outer?.source !== 'agent') continue
+    const inner = outer.event as { type?: string; payload?: Record<string, unknown> } | undefined
+    if (inner?.type === 'assistant.message' && typeof inner.payload?.text === 'string')
+      current.message = true
+    if (inner?.type !== 'model.call.completed') continue
+    const payload = inner.payload
+    if (!payload?.usage || typeof payload.model !== 'string' || isReplayedModelCall(payload))
+      return undefined
+    current.model = payload.model
+    addUsage(current.usage, payload)
+  }
+  return current
 }
 
 function extractSubagentEvents(
@@ -830,13 +910,23 @@ export function invalidTurn(
     return json({ error: 'subagents are disabled for this app' }, 400)
   if (input.payer !== undefined && !options.offered.includes(input.payer as Contracts.Payer))
     return json({ error: `payer must be one of ${options.offered.join(', ')}` }, 400)
-  if (
-    input.images !== undefined &&
-    (!Array.isArray(input.images) ||
-      input.images.length > 8 ||
-      input.images.some((path) => typeof path !== 'string'))
-  )
-    return json({ error: 'images must be at most 8 workspace paths' }, 400)
+  for (const key of ['images', 'files'] as const) {
+    const paths = input[key]
+    if (
+      paths !== undefined &&
+      (!Array.isArray(paths) || paths.length > 8 || paths.some((path) => typeof path !== 'string'))
+    )
+      return json({ error: key + ' must be at most 8 workspace paths' }, 400)
+  }
+  const files = (input.files as readonly string[] | undefined)?.length ?? 0
+  const images = (input.images as readonly string[] | undefined)?.length ?? 0
+  if (files > 0 && images + files > Files.maxPromptAttachments)
+    return json(
+      {
+        error: `images and files take at most ${Files.maxPromptAttachments} workspace paths together`,
+      },
+      400,
+    )
   return undefined
 }
 
@@ -900,6 +990,14 @@ export function extractTurnShape(
 }
 
 const retireTimeoutMs = 2_000
+
+class ReopenError extends Error {
+  override readonly name = 'AppRunner.ReopenError'
+}
+
+function requiresReopen(error: unknown): boolean {
+  return error instanceof RemoteSql.StaleLeaseError || error instanceof ReopenError
+}
 
 function settledWithin(promise: Promise<unknown>, ms = retireTimeoutMs): Promise<void> {
   return new Promise((resolve) => {
@@ -1568,6 +1666,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function persistTurnReport(persistOptions: {
+    active?: ActiveDrive
     clearAlarm?: boolean | undefined
     clearCancelled?: boolean | undefined
     env: E
@@ -1593,13 +1692,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       view,
       env,
       ref.metadata.codex_calls,
+      ref.observed,
     ).catch(() => view.report)
     if (unfinishedStatuses.has(full.status)) {
       await ref.flushDeferredGate?.().catch(() => undefined)
       return
     }
     const serialized = JSON.stringify(full)
-    const fitsValueLimit = encoder.encode(serialized).byteLength <= valueLimit
+    const fitsValueLimit = fitsReport(serialized, valueLimit)
     const deferred = ref.deferredGate
     let piggybacked = false
     if (
@@ -1638,6 +1738,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
         .catch(() => undefined)
     }
+    if (persistOptions.active) persistOptions.active.report = full
     await notifyTurnComplete(ref, env, scope, sessionId, requestId, full)
   }
 
@@ -1688,6 +1789,27 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         : {}),
       scope,
     })
+  }
+
+  async function promptMedia(
+    input: Record<string, unknown>,
+    descriptor: App.SessionDescriptor,
+    fs: () => SqlFileSystem.SqlFileSystem,
+  ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
+    const imagesRequested = Array.isArray(input.images) && input.images.length > 0
+    const filesRequested = Array.isArray(input.files) && input.files.length > 0
+    if (
+      app.workspace === false ||
+      (!imagesRequested && !filesRequested) ||
+      (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+    )
+      return {}
+    const { images, files } = await Files.promptMedia(
+      fs(),
+      { images: input.images, files: input.files },
+      { root: app.workspace?.cwd ?? '/workspace' },
+    )
+    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
   }
 
   async function buildShell(
@@ -1979,20 +2101,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const lingerMs = modelSocketLingerMs
 
     let outboundFailed = false
-    const outboundConnecting = enabled
-      ? Executor.connect(egress(env), {
-          authority,
-          policy: {
-            max_frame_bytes: remoteMaxFrameBytes,
-            timeout_ms: remoteTimeoutMs,
-          },
-        }).then((connected) => {
-          void connected.closed.then(() => {
-            outboundFailed = true
+    const outboundConnecting =
+      enabled && !openOptions.readOnly
+        ? Executor.connect(egress(env), {
+            authority,
+            policy: {
+              max_frame_bytes: remoteMaxFrameBytes,
+              timeout_ms: remoteTimeoutMs,
+            },
+          }).then((connected) => {
+            void connected.closed.then(() => {
+              outboundFailed = true
+            })
+            return connected
           })
-          return connected
-        })
-      : undefined
+        : undefined
+    void outboundConnecting?.catch(() => undefined)
 
     const handExecutors = new Map<string, SessionOptions.HandExecutor>()
     ref.releaseHands = () => {
@@ -2330,6 +2454,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     })
 
     try {
+      await outboundConnecting
       await runtime.open(cfg, rtOptions)
       if (!openOptions.readOnly) ref.syncHands = () => syncHands(runtime, ref, scope)
       return runtime
@@ -2744,6 +2869,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (ref.cancelled.has(activeId)) {
           await runtime.cancel(scope, activeId, {}).catch(() => undefined)
           await persistTurnReport({
+            active: driveEntry,
             env: ref.env,
             epoch: ref.epoch,
             ref,
@@ -2826,6 +2952,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await releaseChildAlarm(ref)
           return report
         }
+        if (driven.retry) throw new ReopenError('turn requires reopen')
+
         sliceSteps++
         await syncHands(runtime, ref, scope)
         await settleSteering(ref)
@@ -2835,6 +2963,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.finished) {
           const wasCancelled = ref.cancelled.delete(activeId)
           await persistTurnReport({
+            active: driveEntry,
             clearAlarm: Boolean(
               ref.clearAlarmOnFinish && pending.length <= 1 && ref.pendingSteers.length === 0,
             ),
@@ -2855,7 +2984,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
         }
 
-        if (driven.retry) throw new Error('turn requires reopen')
         if (driven.finished) {
           if (ref.pendingSteers.length > 0) {
             const followups = ref.pendingSteers.splice(0)
@@ -2894,7 +3022,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           if (submitted.submitted === 'accepted') {
             for (;;) {
               const driven = await runtime.drive(steer.request_id)
-              if (driven.retry) throw new Error('turn requires reopen')
+              if (driven.retry) throw new ReopenError('turn requires reopen')
               if (driven.finished) {
                 await persistTurnReport({
                   env: ref.env,
@@ -2979,23 +3107,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await runtime.setThinking(parsed.thinking as Contracts.Thinking)
         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
       }
-      const images =
-        app.workspace === false ||
-        !Array.isArray(parsed.images) ||
-        parsed.images.length === 0 ||
-        !parsed.images.every((path): path is string => typeof path === 'string') ||
-        (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
-          ? []
-          : await Files.promptImages(
-              workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
-              parsed.images,
-              {
-                root: app.workspace?.cwd ?? '/workspace',
-              },
-            )
+      const media = await promptMedia(parsed, ref.descriptor, () =>
+        workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
+      )
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
-        ...(images.length ? { images } : {}),
+        ...media,
         ...(Number.isSafeInteger(parsed.instruction_revision)
           ? { instruction_revision: parsed.instruction_revision as number }
           : {}),
@@ -3282,7 +3399,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return { events, bytes }
       })
 
+    ref.observed = undefined
     ref.published = (events, bytes) => {
+      if ((ref.descriptor.provider ?? 'claude') === 'claude')
+        ref.observed = observeTurn(ref.observed, events)
       ref.turnProgressObserver?.(events)
       captureRunConfig(ref, events)
       const codexCalls = captureCodexCalls(ref, events)
@@ -3321,37 +3441,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       declare()
       if (!ref.watched) {
-        if (
-          ref.hadRecovery &&
-          events.some((entry) => {
-            let o: unknown = entry.event
-            if (typeof o === 'string') {
-              try {
-                o = JSON.parse(o)
-              } catch {
-                return false
-              }
-            }
-            const ev =
-              o &&
-              typeof o === 'object' &&
-              (o as { source?: unknown }).source === 'agent' &&
-              (o as { event?: unknown }).event
-                ? (o as { event: Record<string, unknown> }).event
-                : (o as Record<string, unknown> | null)
-            const t = ev?.type
-            return (
-              t === 'tool.result' ||
-              t === 'turn.completed' ||
-              t === 'assistant.message' ||
-              (t === 'model.call.completed' &&
-                Number(
-                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
-                    ?.output_tokens ?? 0,
-                ) > 0)
-            )
-          })
-        ) {
+        if (ref.hadRecovery && Lease.progressed(events)) {
           ref.hadRecovery = false
           enqueuePublished(() => ({ bytes, events }))
         }
@@ -4055,10 +4145,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void openControl()
         .connect()
         .catch(() => undefined)
-      const runtime = await open().catch((error: unknown) => {
+      const runtime = await open().catch(async (error: unknown) => {
         ref.control?.close()
+        if (error instanceof Executor.RejectedError) {
+          if (!begun.has_gates && pending.length === 0) {
+            await stub.setAlarm({ delay_ms: null, epoch: begun.epoch })
+          } else if (acquireOptions.requestId !== undefined) {
+            await stub.armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs, handoff: true })
+          } else {
+            await stub.setAlarm({ delay_ms: effectiveRecoveryDelayMs, epoch: begun.epoch })
+          }
+          return error
+        }
         throw error
       })
+      if (runtime instanceof Executor.RejectedError)
+        return { error: json({ error: runtime.message, status: runtime.status }, 502) }
       let sessionRef: WarmSession<E> | undefined
       const isolateId = IsolateMemory.register(
         {
@@ -4099,9 +4201,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             scope,
             sessionId: begun.session_id,
           }).catch(async (error: unknown) => {
-            await runtime.dispose().catch(() => undefined)
-            runtimeIsolateIds.delete(runtime)
-            IsolateMemory.unregister(isolateId)
+            await retireRuntime(ref, runtime)
             throw error
           })
           await drainDelivery.flush()
@@ -4222,20 +4322,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           }
         }
-        const images =
-          app.workspace === false ||
-          !Array.isArray(input.images) ||
-          input.images.length === 0 ||
-          (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-            ? []
-            : await Files.promptImages(
-                workspaceFs(session.remoteSql, scope, descriptor, env),
-                input.images,
-                { root: app.workspace?.cwd ?? '/workspace' },
-              )
+        const media = await promptMedia(input, descriptor, () =>
+          workspaceFs(session.remoteSql, scope, descriptor, env),
+        )
         const submitted = await session.runtime.submit(scope, {
           ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-          ...(images.length ? { images } : {}),
+          ...media,
           ...(Number.isSafeInteger(input.instruction_revision)
             ? { instruction_revision: input.instruction_revision as number }
             : {}),
@@ -4286,16 +4378,28 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ctx.waitUntil(
       active.done
         .then(async () => {
-          if (driving.has(key) || warm.get(key) !== session || !session.runtime.reusable) return
-          const turn = await session.runtime.turn(scope, requestId).catch(() => null)
-          if (!turn || !unfinishedStatuses.has(turn.report.status)) return
+          const available = () =>
+            !driving.has(key) && warm.get(key) === session && session.runtime.reusable
+          if (!available()) return
+
+          const turn = await withWarmRead(key, session.runtime, () =>
+            session.runtime.turn(scope, requestId).catch(() => null),
+          )
+          if (!turn || !unfinishedStatuses.has(turn.report.status) || !available()) return
+          if (env.SELF) {
+            await evict(key, session)
+            await stub.armRecoveryAlarm({ delay_ms: 0, handoff: true })
+            return
+          }
           session.ref.abort = new AbortController()
           session.ref.env = env
           session.ref.stub = stub
           session.ref.waitUntil = (promise) => ctx.waitUntil(promise)
-          if (descriptor.thinking !== undefined) {
-            await session.runtime.setThinking(descriptor.thinking)
-            session.ref.descriptor.thinking = descriptor.thinking
+          const thinking = descriptor.thinking
+          if (thinking !== undefined) {
+            await withWarmRead(key, session.runtime, () => session.runtime.setThinking(thinking))
+            if (!available()) return
+            session.ref.descriptor.thinking = thinking
           }
           session.remoteSql.commitNext({ clear_pending_turn: requestId })
           await driveToCompletion({
@@ -4382,17 +4486,26 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       status?: number
     }> => {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const acquired = await acquireSession({
-          active: true,
-          descriptor,
-          env,
-          forceBegin: attempt > 0,
-          input,
-          key,
-          requestId,
-          scope,
-          stub,
-        })
+        let acquired: Awaited<ReturnType<typeof acquireSession>>
+        try {
+          acquired = await acquireSession({
+            active: true,
+            descriptor,
+            env,
+            forceBegin: attempt > 0,
+            input,
+            key,
+            requestId,
+            scope,
+            stub,
+          })
+        } catch (error) {
+          if (error instanceof RemoteSql.StaleLeaseError && error.deleted)
+            return { error: json({ error: 'session deleted' }, 410) }
+          if (!requiresReopen(error)) throw error
+          if (attempt < 2) continue
+          return { error: json({ error: 'runner lease moved; retry request' }, 409) }
+        }
         if (acquired.error) return { error: acquired.error }
         const session = acquired.session!
         session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
@@ -4433,21 +4546,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 },
               }
 
-            const images =
-              app.workspace === false ||
-              !Array.isArray(input.images) ||
-              input.images.length === 0 ||
-              (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-                ? []
-                : await Files.promptImages(
-                    workspaceFs(session.remoteSql, scope, descriptor, env),
-                    input.images,
-                    { root: app.workspace?.cwd ?? '/workspace' },
-                  )
+            const media = await promptMedia(input, descriptor, () =>
+              workspaceFs(session.remoteSql, scope, descriptor, env),
+            )
 
             const submitted = await session.runtime.submit(scope, {
               ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-              ...(images.length ? { images } : {}),
+              ...media,
               ...(Number.isSafeInteger(input.instruction_revision)
                 ? { instruction_revision: input.instruction_revision as number }
                 : {}),
@@ -4527,9 +4632,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await evict(key, session)
           if (error instanceof RemoteSql.StaleLeaseError && error.deleted)
             return { error: json({ error: 'session deleted' }, 410) }
-          const moved =
-            error instanceof RemoteSql.StaleLeaseError ||
-            (error instanceof Error && error.message === 'turn requires reopen')
+          const moved = requiresReopen(error)
           if (moved && streamed)
             return {
               code: 'lease_moved',
@@ -4670,21 +4773,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   ),
                 }
 
-              const images =
-                app.workspace === false ||
-                !Array.isArray(input.images) ||
-                input.images.length === 0 ||
-                (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-                  ? []
-                  : await Files.promptImages(
-                      workspaceFs(session.remoteSql, scope, descriptor, env),
-                      input.images,
-                      { root: app.workspace?.cwd ?? '/workspace' },
-                    )
+              const media = await promptMedia(input, descriptor, () =>
+                workspaceFs(session.remoteSql, scope, descriptor, env),
+              )
 
               const submitted = await session.runtime.submit(scope, {
                 ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-                ...(images.length ? { images } : {}),
+                ...media,
                 ...(Number.isSafeInteger(input.instruction_revision)
                   ? { instruction_revision: input.instruction_revision as number }
                   : {}),
@@ -4720,6 +4815,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
             const submitted = prep.submitted!
             const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
+            const needsAlarm =
+              env.SELF &&
+              (descriptor.provider === 'codex' ||
+                app.hands === 'always' ||
+                keepsCrossRequestIo(session))
+            const handoff = async () => {
+              await session.remoteSql.flush()
+              await delivery.flush()
+              await evict(key, session)
+              await stub.armRecoveryAlarm({ delay_ms: 0, handoff: true })
+              return json(submitted.turn.report, unfinished ? 202 : 200)
+            }
             if (unfinished) {
               const queued = Lease.alive(
                 await stub.enqueueTurn({
@@ -4741,6 +4848,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 if (attempt === 0) continue
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
+              if (needsAlarm) return await handoff()
               session.remoteSql.commitNext({ clear_pending_turn: requestId })
               const slice = {
                 maxDurationMs: app.backgroundSliceMs ?? waitUntilSliceMs,
@@ -4851,6 +4959,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               handedToBackground = true
               ctx.waitUntil(background)
             } else if (deferredQueued.length > 0) {
+              if (needsAlarm) return await handoff()
               const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
               const hardCapMs =
                 app.backgroundSliceMs !== undefined
@@ -4942,9 +5051,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             await evict(key, session)
             if (error instanceof RemoteSql.StaleLeaseError && error.deleted)
               return json({ error: 'session deleted' }, 410)
-            const moved =
-              error instanceof RemoteSql.StaleLeaseError ||
-              (error instanceof Error && error.message === 'turn requires reopen')
+            const moved = requiresReopen(error)
             if (moved) {
               if (attempt === 0) continue
               return json({ error: 'runner lease moved; retry request' }, 409)
@@ -5226,7 +5333,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const ids = new Set<string>()
         for (const item of pending) ids.add(item.report.request_id)
         for (const item of deferredQueued) ids.add(item.request_id)
-        for (const item of session.ref.pendingSteers) ids.add(item.request_id)
+        const steers = session.ref.pendingSteers.splice(0)
+        for (const item of steers) ids.add(item.request_id)
         for (const requestId of ids) {
           await failTurnCleanly({
             code: 'crash_loop',
@@ -5246,6 +5354,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             await notifyChildParent(session.ref, requestId, { detail: message, status: 'failed' })
           }
         }
+        await ackSteers(
+          session.ref,
+          steers.map((steer) => steer.id),
+        )
         await delivery.flush()
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
         await evict(key, session)
@@ -5400,6 +5512,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     turn: Contracts.TurnView,
     env: E,
     codexCalls?: string | undefined,
+    observed?: ObservedTurn | undefined,
   ): Promise<Contracts.TurnReport> {
     const report = turn.report
     if (report.status !== 'completed') return report
@@ -5407,22 +5520,40 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const provider = (
       typeof metadata.provider === 'string' ? metadata.provider : 'claude'
     ) as Contracts.ModelProvider
+    const answer = report.ok || undefined
+    const original = answer?.usage
+    if (
+      provider === 'claude' &&
+      !codexCalls &&
+      observed?.message &&
+      observed.requestId === report.request_id &&
+      observed.first === turn.first_seq &&
+      observed.last === turn.last_seq &&
+      observed.model &&
+      observed.model === answer?.model &&
+      typeof answer.message === 'string' &&
+      original &&
+      coversCalls(original, observed.usage)
+    ) {
+      return {
+        ok: { session_id: sessionId, model: observed.model, message: answer.message, usage: original },
+        request_id: report.request_id,
+        status: report.status,
+      }
+    }
+
     const submittedModel =
       typeof metadata.model === 'string' ? metadata.model : defaultModel(env, provider)
-    const usage = {
-      input_tokens: 0,
-      cached_input_tokens: 0,
-      cache_write_input_tokens: 0,
-      output_tokens: 0,
-      reasoning_output_tokens: 0,
-      total_tokens: 0,
-    }
+    const usage = emptyUsage()
     let message: string | undefined
     let model: unknown
     let after = 0
     const seenCodex = new Map<string, number>()
     for (;;) {
-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
+      const page = await runtime.page(scope, after, pageSize, {
+        max_bytes: eventPageDefaultBytes,
+        request_id: report.request_id,
+      })
       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
       for (const logged of events) {
         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
@@ -5431,33 +5562,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           message = payload.text
         else if (inner?.type === 'model.call.completed') {
           model = payload.model
-          const called = (payload.usage ?? {}) as {
-            input_tokens?: number
-            input_tokens_details?: { cache_write_tokens?: number; cached_tokens?: number }
-            output_tokens?: number
-            output_tokens_details?: { reasoning_tokens?: number }
-            total_tokens?: number
-          }
-          usage.input_tokens += called.input_tokens ?? 0
-          usage.cached_input_tokens += called.input_tokens_details?.cached_tokens ?? 0
-          usage.cache_write_input_tokens += called.input_tokens_details?.cache_write_tokens ?? 0
-          usage.output_tokens += called.output_tokens ?? 0
-          usage.reasoning_output_tokens += called.output_tokens_details?.reasoning_tokens ?? 0
-          usage.total_tokens += called.total_tokens ?? 0
+          addUsage(usage, payload)
         }
       }
       if (!page.has_more || page.next_cursor <= after) break
       after = page.next_cursor
     }
     if (message === undefined) return report
+
     return {
       ok: {
         session_id: sessionId,
         // A Codex turn's logged model calls carry no model (its gate log keeps only the response's
         // id and output), so the model the turn was submitted with stands in.
-        model: model ?? submittedModel,
-        message,
-        usage,
+        model: typeof model === 'string' ? model : submittedModel,
+        message: answer?.message ?? message,
+        usage: original && coversCalls(original, usage) ? original : usage,
       },
       request_id: report.request_id,
       status: report.status,
@@ -5476,36 +5596,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let active = driving.get(key)
     if (active) {
       if (active.requestId === requestId && isDriveFreshForRead(active)) {
-        return json({
-          request_id: requestId,
-          status: active.cancelRequested.has(requestId) ? 'cancelled' : 'running',
-        })
+        if (active.report?.request_id === requestId) return json(active.report)
+        return json({ request_id: requestId, status: 'running' })
       }
       if (active.requestId !== requestId && isDriveStale(active)) {
         await reclaimZombieDrive(key, active)
         active = undefined
       }
-    }
-    const held = active ? undefined : warm.get(key)
-    if (held && held.runtime.reusable) {
-      held.ref.env = env
-      held.ref.stub = stub
-      const found = await withWarmRead(key, held.runtime, async () => {
-        const turn = await held.runtime.turn(scope, requestId).catch(() => null)
-        return (
-          turn &&
-          reported(
-            held.runtime,
-            scope,
-            held.sessionId,
-            pageSize,
-            turn,
-            env,
-            held.metadata.codex_calls,
-          )
-        )
-      })
-      if (found && !unfinishedStatuses.has(found.status)) return json(found)
     }
     const meta = Lease.alive(await stub.readOpen({ request_id: requestId, scope }))
     if (meta.turn_report !== undefined) {
@@ -5516,20 +5613,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return json(JSON.parse(meta.turn_report))
       } catch {}
     }
+    if (meta.pending_steer) return json({ request_id: requestId, status: 'queued', steered: true })
     if (active && driving.get(key) === active && !meta.active_running && !meta.lease_fresh) {
       await reclaimZombieDrive(key, active)
       active = undefined
     }
     if (meta.active_running) {
-      return json({
-        request_id: requestId,
-        status: meta.active_cancelled ? 'cancelled' : 'running',
-      })
+      return json({ request_id: requestId, status: 'running' })
     }
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
       if (!meta.lease_fresh && !driving.has(key) && !resuming.has(key)) {
-        if (ctx && env.SELF) {
+        if (env.SELF) {
           // Delegate recovery to DO alarm() -> streaming SELF /recover so long turns never get
           // trapped inside Cloudflare Workers' 30s post-response ctx.waitUntil cap.
           await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
@@ -5549,7 +5644,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
-        const refreshed = await updated.runtime.turn(scope, requestId).catch(() => null)
+        const refreshed = await withWarmRead(key, updated.runtime, () =>
+          updated.runtime.turn(scope, requestId).catch(() => null),
+        )
         if (refreshed) return json(refreshed.report)
       }
       return json({ request_id: requestId, status: 'queued' })
@@ -5578,7 +5675,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (!found) return json({ error: 'request not found' }, 404)
     if (!unfinishedStatuses.has(found.report.status) && stub.saveTurnReport) {
       const serialized = JSON.stringify(found.report)
-      if (encoder.encode(serialized).byteLength <= valueLimit) {
+      if (fitsReport(serialized, valueLimit)) {
         await stub
           .saveTurnReport({
             report: serialized,
@@ -5589,7 +5686,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
     }
     if (unfinishedStatuses.has(found.report.status) && !meta.lease_fresh && !driving.has(key)) {
-      if (ctx && env.SELF) {
+      if (env.SELF) {
         await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
       } else if (ctx) {
         ctx.waitUntil(
@@ -5691,18 +5788,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (warmPage) {
         page = warmPage
       } else {
-        const meta = Lease.alive(
-          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
-        )
+        const meta = Lease.alive(await stub.readOpen({ scope }))
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (
-          meta.recent_events !== undefined &&
-          !(after > 0 && codexCalls && hasZeroUsageModelCall(meta.recent_events.events))
-        ) {
-          page = meta.recent_events
-        } else if (!meta.has_gates) {
+        if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
@@ -5816,6 +5906,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function handleWarm(request: Request, env: E, params: SessionParams): Promise<Response> {
+    if (app.beforeModelDispatch) return new Response(null, { status: 204 })
     if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
     const { account, descriptor, name, scope, stub } = params
     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)

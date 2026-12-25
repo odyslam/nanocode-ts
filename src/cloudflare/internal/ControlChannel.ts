@@ -1,3 +1,4 @@
+import * as Base64 from '../../internal/Base64.ts'
 import type * as Contracts from '../../Contracts.ts'
 import type * as Lease from './Lease.ts'
 
@@ -56,31 +57,15 @@ export type ServerFrame =
     }
   | SidebandFrame
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)))
-  }
-  return btoa(binary)
-}
-
-function decodeBase64(text: string): ArrayBuffer {
-  const binary = atob(text)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes.buffer
-}
-
 export function packSqlValue(value: Contracts.SqlValue | ArrayBufferView): PackedSqlValue {
-  if (value instanceof ArrayBuffer) return { $b: encodeBase64(new Uint8Array(value)) }
+  if (value instanceof ArrayBuffer) return { $b: Base64.encode(new Uint8Array(value)) }
   if (ArrayBuffer.isView(value))
-    return { $b: encodeBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) }
+    return { $b: Base64.encode(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) }
   return value
 }
 
 export function unpackSqlValue(value: PackedSqlValue): Contracts.SqlValue {
-  if (value !== null && typeof value === 'object' && '$b' in value) return decodeBase64(value.$b)
+  if (value !== null && typeof value === 'object' && '$b' in value) return Base64.decode(value.$b).buffer
   return value
 }
 

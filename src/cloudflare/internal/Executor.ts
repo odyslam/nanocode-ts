@@ -33,10 +33,17 @@ export function connect(
     )
     const socket = response.webSocket
     if (response.status !== 101 || !socket) {
-      const detail = await response.json<{ error?: string }>().then(
-        (body) => body.error,
-        () => undefined,
-      )
+      try {
+        socket?.close(1002, 'remote executor connection rejected')
+      } catch {}
+      const body = await response.json<unknown>().catch(() => undefined)
+      const detail =
+        body !== null &&
+        typeof body === 'object' &&
+        'error' in body &&
+        typeof body.error === 'string'
+          ? body.error
+          : undefined
       throw new RejectedError(
         response.status,
         `remote executor connection rejected with status ${response.status}${detail ? `: ${detail}` : ''}`,
@@ -46,10 +53,7 @@ export function connect(
       try {
         socket.close(1002, 'remote executor did not negotiate nanocode-wire: zstd-stream')
       } catch {}
-      throw new RejectedError(
-        426,
-        'remote executor did not negotiate nanocode-wire: zstd-stream',
-      )
+      throw new RejectedError(426, 'remote executor did not negotiate nanocode-wire: zstd-stream')
     }
     socket.accept()
     return socket

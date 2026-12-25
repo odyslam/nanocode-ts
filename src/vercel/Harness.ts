@@ -1754,7 +1754,11 @@ async function place(
   for (const file of attached.files) {
     if (workspace) await Files.write(workspace, file.path, file.bytes)
     const type = Files.sniff(file.bytes)
-    if (seesImages && Files.promptImageTypes.has(type) && images.length < Files.maxPromptImages)
+    if (
+      seesImages &&
+      Files.promptImageTypes.has(type) &&
+      images.length < Files.maxPromptAttachments
+    )
       images.push(Files.dataUrl(file.bytes, type))
   }
   const submitted = await runtime.submit(scope, {

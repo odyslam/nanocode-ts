@@ -230,7 +230,7 @@ export function open(url: string, options: Options = {}): Host {
   const host: Host = {
     schema,
     ...(valueLimit === undefined ? {} : { value_limit: valueLimit }),
-    async transaction(_kind, _operation, statements, access = 'write', reach) {
+    async transaction(_kind, operation, statements, access = 'write', reach) {
       if (closed) throw new Error('the Postgres host for ' + redact(url) + ' is closed')
       if (ready !== undefined) await ready
       ready = undefined
@@ -242,7 +242,16 @@ export function open(url: string, options: Options = {}): Host {
           const rows = await tx
             .unsafe(text(query), values.map(bind) as never[], { prepare: true })
             .values()
-          all.push(rows.map((row) => (row as unknown[]).map(read)))
+          all.push(
+            rows.map((row) =>
+              (row as unknown[]).map((value, index) => {
+                const column = rows.columns[index]
+                if (column === undefined) throw new Error('the Postgres result has no column type')
+
+                return read(value, { binary: operation.startsWith('mws_'), type: column.type })
+              }),
+            ),
+          )
         }
         return all
       })
@@ -325,8 +334,28 @@ function bind(value: Contracts.SqlValue) {
   return value instanceof ArrayBuffer ? new Uint8Array(value) : value
 }
 
-function read(value: unknown): Contracts.SqlValue {
+function read(value: unknown, options: read.Options): Contracts.SqlValue {
   if (value === null || value === undefined) return null
+
+  if (options.binary && options.type === 20) {
+    if (
+      (typeof value !== 'bigint' && typeof value !== 'number' && typeof value !== 'string') ||
+      (typeof value === 'number' && !Number.isSafeInteger(value))
+    )
+      throw new Error('the Postgres int8 result is not an exact integer')
+
+    const integer = BigInt(value)
+    if (BigInt.asIntN(64, integer) !== integer)
+      throw new Error('the Postgres int8 result is outside the signed 64-bit range')
+
+    const bytes = new ArrayBuffer(8)
+    new DataView(bytes).setBigInt64(0, integer, false)
+    return bytes
+  }
+
+  if (options.binary && options.type === 16 && typeof value === 'boolean')
+    return Uint8Array.of(value ? 1 : 0).buffer
+
   if (typeof value === 'string' || typeof value === 'number') return value
   if (typeof value === 'bigint')
     return value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER)
@@ -337,6 +366,13 @@ function read(value: unknown): Contracts.SqlValue {
     return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer
   if (value instanceof Date) return value.toISOString()
   return JSON.stringify(value)
+}
+
+declare namespace read {
+  type Options = {
+    binary: boolean
+    type: number
+  }
 }
 
 function redact(url: string) {

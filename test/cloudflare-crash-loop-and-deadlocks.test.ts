@@ -986,7 +986,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
         {
           created_at: Date.now(),
           event: {
-            event: { payload: { usage: { output_tokens: 42 } }, type: 'model.call.completed' },
+            event: { payload: { content: 'ok', status: 'success' }, type: 'tool.result' },
             source: 'agent',
           },
           request_id: 'req-p1',
@@ -1001,7 +1001,79 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
     assert.equal(
       afterProgressReset.crash_loop,
       undefined,
-      'real model output progress must reset consecutive crash_recoveries counter',
+      'a completed tool result must reset consecutive crash_recoveries counter',
+    )
+
+    for (const entry of doMap.values()) entry.state.close()
+  })
+
+  it('counts recoveries that only repeat model output toward the crash-loop limit', async () => {
+    runtimeRegistry.reset()
+    const doMap = new Map<string, { instance: unknown; state: SimDurableObjectState }>()
+    const maxCrashRecoveries = 2
+    const app = App.create({
+      authenticate: async () => 'acct-replay',
+      egress: () => ({ fetch: () => Promise.resolve(new Response('ok')) }),
+      maxCrashRecoveries,
+      recoveryDelayMs: 40,
+    })
+
+    const env = makeEnv(
+      doMap,
+      app.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+      async (request, currentEnv) => {
+        if (request.url.endsWith('/recover')) return new Response('crash', { status: 500 })
+        return app.fetch(request, currentEnv)
+      },
+    )
+
+    const key = JSON.stringify(['acct-replay', 'replay-sess'])
+    const sessions = env.SESSIONS as unknown as {
+      get(id: unknown): {
+        alarm(): Promise<void>
+        begin(req: unknown): Promise<{ crash_loop?: true; epoch?: number; kind: string }>
+        deliverEvents(req: unknown): Promise<unknown>
+        saveMetadata(req: { entries: Record<string, string>; epoch: number }): Promise<unknown>
+      }
+      idFromName(n: string): unknown
+    }
+    const stub = sessions.get(sessions.idFromName(key))
+    const begun = await stub.begin({ request_id: 'req-r1', scope: 'owner' })
+    assert.equal(begun.kind, 'leased')
+    await stub.saveMetadata({
+      entries: {
+        authority: JSON.stringify({ account_id: 'acct-replay', session_name: 'replay-sess' }),
+      },
+      epoch: begun.epoch!,
+    })
+
+    const replayed = [
+      { payload: { usage: { output_tokens: 42 } }, type: 'model.call.completed' },
+      { payload: { text: 'Rendering the preview again.' }, type: 'assistant.message' },
+    ]
+    const outcomes: string[] = []
+    let seq = 0
+    for (let attempt = 0; attempt < maxCrashRecoveries; attempt++) {
+      await stub.alarm()
+      const lease = await stub.begin({ scope: 'owner' })
+      outcomes.push(lease.crash_loop ? 'crash_loop' : lease.kind)
+      if (lease.crash_loop) break
+      await stub.deliverEvents({
+        epoch: lease.epoch!,
+        published: replayed.map((event) => ({
+          created_at: Date.now(),
+          event: { event, source: 'agent' },
+          request_id: 'req-r1',
+          seq: ++seq,
+        })),
+        scope: 'owner',
+      })
+    }
+
+    assert.deepEqual(
+      outcomes,
+      ['leased', 'crash_loop'],
+      'model output that every recovery repeats must not reset the crash-loop budget',
     )
 
     for (const entry of doMap.values()) entry.state.close()

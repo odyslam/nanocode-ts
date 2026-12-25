@@ -1,3 +1,4 @@
+import * as Base64 from '../internal/Base64.ts'
 import type * as Contracts from '../Contracts.ts'
 import type * as App from './App.ts'
 
@@ -299,10 +300,7 @@ async function image(
   } finally {
     releaseFile()
   }
-  let binary = ''
-  for (let at = 0; at < bytes.length; at += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
-  return json({ created: Math.floor(Date.now() / 1000), data: [{ b64_json: btoa(binary) }] })
+  return json({ created: Math.floor(Date.now() / 1000), data: [{ b64_json: Base64.encode(bytes) }] })
 }
 
 async function model(

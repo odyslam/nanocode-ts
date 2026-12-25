@@ -65,10 +65,9 @@ export function acquire(state: State, options: acquire.Options): acquire.ReturnT
   const seen = new Set<string>()
   const ready = options.candidates.filter((candidate) => {
     const normalized = candidate.subject.toLowerCase()
-    const dedupe = normalized + ':' + candidate.plan
-    if (seen.has(dedupe)) return false
-    seen.add(dedupe)
-    const key = planKey(normalized)
+    const key = planKey(normalized, candidate.plan)
+    if (seen.has(key)) return false
+    seen.add(key)
     if (exclude?.has(key)) return false
     return restingUntil(state, { key, now }) === null
   })
@@ -78,14 +77,16 @@ export function acquire(state: State, options: acquire.Options): acquire.ReturnT
     !exclude?.has('credit') &&
     restingUntil(state, { key: 'credit', now }) === null
   const creditActive = counts.get('credit') ?? 0
-  const readyKeys = ready.map((candidate) => planKey(candidate.subject.toLowerCase()))
+  const readyKeys = ready.map((candidate) =>
+    planKey(candidate.subject.toLowerCase(), candidate.plan),
+  )
   const base = baselineVirtual(state.entries, readyKeys)
 
   const chosen: Resource | null = (() => {
     if (ready.length > 0) {
       const scored = ready.map((candidate, index) => {
         const subject = candidate.subject.toLowerCase()
-        const key = planKey(subject)
+        const key = planKey(subject, candidate.plan)
         const entry = state.entries[key]
         const active = counts.get(key) ?? 0
         const virtualCost = (entry?.virtualCost ?? base) + active * policy.defaultCallMicro
@@ -285,12 +286,17 @@ export function meterResponse(response: Response, options: meterResponse.Options
       await finish(tail)
     },
     async pull(controller) {
-      const step = await reader.read()
-      if (step.done) {
-        controller.close()
-        return
+      try {
+        const step = await reader.read()
+        if (step.done) {
+          controller.close()
+          return
+        }
+        controller.enqueue(step.value)
+      } catch (error) {
+        await finish(tail)
+        controller.error(error)
       }
-      controller.enqueue(step.value)
     },
   })
 
@@ -361,12 +367,13 @@ export function parseUsageFromText(text: string): Usage | undefined {
   return { input_tokens: input, output_tokens: output }
 }
 
-export function planKey(subject: string): string {
-  return 'plan:' + subject.toLowerCase()
+export function planKey(subject: string, plan?: Plans.Provider): string {
+  const normalized = subject.toLowerCase()
+  return plan ? 'plan:' + plan + ':' + normalized : 'plan:' + normalized
 }
 
 export function resourceKey(resource: Resource): string {
-  return resource.kind === 'credit' ? 'credit' : planKey(resource.subject)
+  return resource.kind === 'credit' ? 'credit' : planKey(resource.subject, resource.plan)
 }
 
 export function restingUntil(state: State, options: restingUntil.Options): number | null {
@@ -424,15 +431,18 @@ export async function route(request: Request, options: route.Options): Promise<R
     const resource = acquired.resource
 
     if (resource.kind === 'plan') {
+      const crossToClaude = provider === 'codex' && resource.plan === 'claude'
       const crossToCodex = provider === 'claude' && resource.plan === 'codex'
       const prepared = (() => {
         try {
           const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as Record<string, unknown>
           const rawModel = String(parsed['model'] ?? dispatch.model ?? '')
           const model = Translate.planModel(rawModel, { provider: resource.plan })
-          const next = crossToCodex
-            ? Translate.anthropicToResponses(parsed, { model })
-            : { ...parsed, model }
+          const next = (() => {
+            if (crossToCodex) return Translate.anthropicToResponses(parsed, { model })
+            if (crossToClaude) return Translate.responsesToAnthropic(parsed, { model })
+            return { ...parsed, model }
+          })()
           return {
             body: new Uint8Array(new TextEncoder().encode(JSON.stringify(next))),
             model,
@@ -468,9 +478,15 @@ export async function route(request: Request, options: route.Options): Promise<R
       }
 
       if (response.ok) {
-        const shaped = crossToCodex
-          ? Translate.responsesToAnthropicStream(response, { model: prepared.model })
-          : response
+        const shaped = (() => {
+          if (crossToCodex) {
+            return Translate.responsesToAnthropicStream(response, { model: prepared.model })
+          }
+          if (crossToClaude) {
+            return Translate.anthropicToResponsesStream(response, { model: prepared.model })
+          }
+          return response
+        })()
         return meterResponse(shaped, {
           onDone: (costMicro) => options.settle(lease.id, { costMicro, now: nowFn(), ok: true }),
           policy,

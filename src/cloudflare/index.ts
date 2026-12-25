@@ -7,6 +7,7 @@ export * as LoaderCells from './LoaderCells.ts'
 export * as Objects from './Objects.ts'
 export * as Plans from './Plans.ts'
 export * as Relay from './Relay.ts'
+export * as Session from './Session.ts'
 export * as Split from './Split.ts'
 export * as Sql from './Sql.ts'
 

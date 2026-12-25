@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode::Tool;
+use nanocode::{Tool, tool_contract::ToolReceipt};
 use nanocode_code_mode::{
     ToolContext, ToolDefinition, ToolOutput, ToolOutputBody, ToolOutputContent,
     code_mode::{
@@ -85,8 +85,10 @@ impl HostCells {
 struct Live {
     journal: Option<Arc<JournalTracker>>,
     origin: String,
+    receipts: Vec<Arc<dyn ToolReceipt>>,
     receiver: Option<UnboundedReceiver<Update>>,
     session: String,
+    truncated: bool,
 }
 
 enum JournalOp {
@@ -530,6 +532,24 @@ async fn drive(
     }
 }
 
+fn nested_context<'a>(owned: &'a OwnedToolContext, call_id: &'a str) -> ToolContext<'a> {
+    let context = owned.as_context();
+    ToolContext::new(
+        context.model(),
+        context.session_id(),
+        call_id,
+        &[],
+        context.output_token_budget(),
+    )
+    .with_shared_history(&owned.history)
+    .with_root_session_id(Some(context.root_session_id()))
+    .with_instruction_revision(context.instruction_revision())
+    .with_host_context(context.host_context())
+    .with_turn_id(context.turn_id())
+    .with_deferred_output()
+    .with_tool_settings(context.tool_settings())
+}
+
 async fn dispatch(work: Dispatch) {
     let call_id = format!("{}/code-{}", work.context.call_id, work.id);
     let started_after_ns = nanos(nanocode_platform::elapsed(work.started));
@@ -557,7 +577,7 @@ async fn dispatch(work: Dispatch) {
                 base.with_structured_result(value)
             }
             JournaledCallState::Running => {
-                let context = work.context.as_context();
+                let context = nested_context(&work.context, &saved.call_id);
                 let recovered = match work.host {
                     true => None,
                     false => {
@@ -593,6 +613,17 @@ async fn dispatch(work: Dispatch) {
 
     let duration_ns = nanos(nanocode_platform::elapsed(begun));
     let success = output.success;
+    let receipts = output.take_receipts();
+    if !receipts.is_empty() {
+        for receipt in &receipts {
+            receipt.carried_by(None);
+        }
+        LIVE.with_borrow_mut(|live| {
+            if let Some(entry) = live.get_mut(&work.cell) {
+                entry.receipts.extend(receipts);
+            }
+        });
+    }
     let value = output.take_structured_result();
     let settle = json!({
         "cell": work.cell,
@@ -643,7 +674,7 @@ async fn execute_and_journal(work: &Dispatch, call_id: &str) -> ToolOutput {
         }
     }
 
-    let context = work.context.as_context();
+    let context = nested_context(&work.context, call_id);
     let output = match work.host {
         true => work.tools.host(&work.name, work.input.clone(), context).await,
         false => work.tools.nested(&work.name, work.input.clone(), context).await,
@@ -701,6 +732,7 @@ fn observe(
 async fn settle(
     cell: u64,
     origin: String,
+    carrier: ToolContext<'_>,
     reply: impl Future<Output = Result<Value, Value>>,
     mut receiver: UnboundedReceiver<Update>,
     mut observer: Option<&mut dyn CodeModeObserver>,
@@ -734,14 +766,21 @@ async fn settle(
             ..
         })
     );
-    let finished_journal = LIVE.with_borrow_mut(|live| match running {
-        true => {
-            if let Some(entry) = live.get_mut(&cell) {
-                entry.receiver = Some(receiver);
+    let finished_journal = LIVE.with_borrow_mut(|live| {
+        let entry = live.get_mut(&cell)?;
+        if let Ok(report) = &report {
+            entry.truncated |= report.truncated;
+            if matches!(report.status, Status::Completed) && !entry.truncated {
+                for receipt in &entry.receipts {
+                    receipt.carried_by_in_turn(carrier.call_id(), carrier.turn_id());
+                }
             }
-            None
         }
-        false => live.remove(&cell).and_then(|entry| entry.journal),
+        if running {
+            entry.receiver = Some(receiver);
+            return None;
+        }
+        live.remove(&cell)?.journal
     });
     if let Some(tracker) = finished_journal {
         tracker.finish().await;
@@ -858,14 +897,24 @@ impl HostCells {
                 Live {
                     journal: journal.clone(),
                     origin: context.call_id.clone(),
+                    receipts: Vec::new(),
                     receiver: None,
                     session: context.session_id.clone(),
+                    truncated: false,
                 },
             )
         });
         let origin = context.call_id.clone();
-        spawn(drive(cell, toolset, context, journal, sender));
-        settle(cell, origin, call(request), receiver, observer).await
+        spawn(drive(cell, toolset, Arc::clone(&context), journal, sender));
+        settle(
+            cell,
+            origin,
+            context.as_context(),
+            call(request),
+            receiver,
+            observer,
+        )
+        .await
     }
 }
 
@@ -987,7 +1036,7 @@ impl CodeModeHost for HostCells {
     fn wait_with_updates<'a>(
         &'a self,
         input: &'a str,
-        _context: ToolContext<'a>,
+        context: ToolContext<'a>,
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
@@ -1014,7 +1063,15 @@ impl CodeModeHost for HostCells {
                     .and_then(Value::as_u64)
                     .unwrap_or(millis(DEFAULT_YIELD)),
             });
-            settle(cell, origin, call(request), receiver, Some(observer)).await
+            settle(
+                cell,
+                origin,
+                context,
+                call(request),
+                receiver,
+                Some(observer),
+            )
+            .await
         })
     }
 

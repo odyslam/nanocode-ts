@@ -170,6 +170,8 @@ struct CodexOptions {
     #[serde(default)]
     single_verification: bool,
     #[serde(default)]
+    subscription_https: bool,
+    #[serde(default)]
     verification_requested: bool,
 }
 
@@ -1413,6 +1415,12 @@ fn codex_harness(
                 };
                 OpenAi::builder(OpenAiAuth::gateway_managed())
                     .chat_gateway(ChatGateway::workers_ai(account_id))
+            }
+            (true, None) if options.subscription_https => {
+                OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
+                    .transport(ResponsesTransport::Https)
+                    .history(ResponsesHistory::FullReplay)
+                    .websocket_warmup(false)
             }
             (true, None) => OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
                 .transport(ResponsesTransport::WebSocket)
@@ -2688,17 +2696,23 @@ impl Session {
 fn submitted_prompt(
     prompt: String,
     images: Vec<String>,
+    files: Vec<PromptFile>,
     instruction_revision: Option<u64>,
 ) -> Prompt {
-    let prompt = if images.is_empty() {
+    let prompt = if images.is_empty() && files.is_empty() {
         Prompt::from(prompt)
     } else {
-        Prompt::content(std::iter::once(UserInput::Text { text: prompt }).chain(
-            images.into_iter().map(|image_url| UserInput::Image {
-                image_url,
-                detail: None,
-            }),
-        ))
+        Prompt::content(
+            std::iter::once(UserInput::Text { text: prompt })
+                .chain(images.into_iter().map(|image_url| UserInput::Image {
+                    image_url,
+                    detail: None,
+                }))
+                .chain(files.into_iter().map(|file| UserInput::File {
+                    file_data: file.file_data,
+                    filename: file.filename,
+                })),
+        )
     };
     match instruction_revision {
         Some(revision) => prompt.with_instruction_revision(revision),
@@ -3083,10 +3097,20 @@ struct SubmitArgs {
     #[serde(default)]
     images: Vec<String>,
     #[serde(default)]
+    files: Vec<PromptFile>,
+    #[serde(default)]
     hand: Option<String>,
     #[serde(default)]
     instruction_revision: Option<u64>,
     metadata: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptFile {
+    file_data: String,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3223,7 +3247,12 @@ fn dispatch_bytes(bytes: &[u8]) -> Dispatch {
             Ok(args) => pending_raw(async move {
                 let submission = Submission {
                     request_id: args.request_id,
-                    prompt: submitted_prompt(args.prompt, args.images, args.instruction_revision),
+                    prompt: submitted_prompt(
+                        args.prompt,
+                        args.images,
+                        args.files,
+                        args.instruction_revision,
+                    ),
                     hand: args.hand,
                     metadata: args.metadata,
                 };

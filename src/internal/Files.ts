@@ -1,4 +1,6 @@
+import * as Base64 from './Base64.ts'
 import type { FileKind, FileSystem } from '../bash/FileSystem.ts'
+import type { PromptFile } from '../Contracts.ts'
 
 export const workspace = '/workspace'
 
@@ -10,7 +12,7 @@ export const maxResponseBytes = 8 * 1024 * 1024
 
 export const maxUploads = 64
 
-export const maxPromptImages = 4
+export const maxPromptAttachments = 4
 
 export const promptImageTypes: ReadonlySet<string> = new Set([
   'image/png',
@@ -18,6 +20,8 @@ export const promptImageTypes: ReadonlySet<string> = new Set([
   'image/gif',
   'image/webp',
 ])
+
+export const promptFileTypes: ReadonlySet<string> = new Set(['application/pdf'])
 
 export type Attachment = { name: string; path: string; type: string; size: number }
 
@@ -194,33 +198,35 @@ export async function upload(
   return { name: chosen, path, type: sniff(bytes).split(';')[0]!, size: bytes.length }
 }
 
-function base64(bytes: Uint8Array): string {
-  let binary = ''
-  for (let index = 0; index < bytes.length; index += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
-  return btoa(binary)
-}
-
 export function dataUrl(bytes: Uint8Array, type = sniff(bytes)): string {
-  return 'data:' + type + ';base64,' + base64(bytes)
+  return 'data:' + type + ';base64,' + Base64.encode(bytes)
 }
 
-export async function promptImages(
+export type PromptMedia = { images: string[]; files: PromptFile[] }
+
+export async function promptMedia(
   fs: FileSystem,
-  paths: unknown,
+  paths: { images?: unknown; files?: unknown },
   options: Options & { max?: number } = {},
-): Promise<string[]> {
-  if (!Array.isArray(paths)) return []
-  const images: string[] = []
-  for (const raw of paths) {
-    if (images.length >= (options.max ?? maxPromptImages)) break
-    if (typeof raw !== 'string') continue
-    const path = resolve(raw, options.root)
-    const stat = path ? await fs.stat(path).catch(() => null) : null
-    if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes)) continue
-    const bytes = await fs.read(path)
-    const type = sniff(bytes)
-    if (promptImageTypes.has(type)) images.push(dataUrl(bytes, type))
+): Promise<PromptMedia> {
+  const media: PromptMedia = { images: [], files: [] }
+  const max = options.max ?? maxPromptAttachments
+  for (const kind of ['images', 'files'] as const) {
+    const list = paths[kind]
+    if (!Array.isArray(list)) continue
+    for (const raw of list) {
+      if (media.images.length + media.files.length >= max) return media
+      if (typeof raw !== 'string') continue
+      const path = resolve(raw, options.root)
+      const stat = path ? await fs.stat(path).catch(() => null) : null
+      if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes))
+        continue
+      const bytes = await fs.read(path)
+      const type = sniff(bytes)
+      if (kind === 'images' && promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
+      if (kind === 'files' && promptFileTypes.has(type))
+        media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+    }
   }
-  return images
+  return media
 }

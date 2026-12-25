@@ -5,6 +5,7 @@ import * as ServerEvents from '../client/ServerEvents.ts'
 import * as ClientTransport from '../client/Transport.ts'
 import type * as Contracts from '../Contracts.ts'
 import * as Files from '../internal/Files.ts'
+import * as Usage from '../internal/Usage.ts'
 import * as Base91 from './internal/Base91.ts'
 
 export const attachmentBytes = 3 * 1024 * 1024
@@ -358,21 +359,23 @@ export function create(options: create.Options): Transport {
           ...(options.signal ? { signal: options.signal } : {}),
         })
         if (!response.ok) throw new Error(`${response.status} ${await response.text()}`)
-        return ((await response.json()) as { agents: Contracts.AgentDirectoryEntry[] }).agents
+        return ((await response.json()) as { agents: Usage.AgentDirectoryEntry[] }).agents.map(
+          Usage.agent,
+        )
       },
       async close(id) {
         return (
           (await control({ action: 'close', agent_id: id })) as {
-            agents: Contracts.AgentSummary[]
+            agents: Usage.AgentSummary[]
           }
-        ).agents
+        ).agents.map(Usage.agent)
       },
       async interrupt(id) {
         return (
           (await control({ action: 'interrupt', agent_id: id })) as {
-            agents: Contracts.AgentSummary[]
+            agents: Usage.AgentSummary[]
           }
-        ).agents
+        ).agents.map(Usage.agent)
       },
       async sendUserMessage(id, options) {
         return (await control({

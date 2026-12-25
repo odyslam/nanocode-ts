@@ -35,7 +35,6 @@ type Cell = {
   queue: Call[]
   session: string
   settle(): void
-  started: number
   timers: Set<ReturnType<typeof setTimeout>>
   wake: (() => void) | undefined
   yielded: boolean
@@ -88,7 +87,6 @@ export function create(options: create.Options = {}): Cells {
       queue: [],
       session: '',
       settle,
-      started: performance.now(),
       timers: new Set(),
       wake: undefined,
       yielded: false,
@@ -112,7 +110,7 @@ export function create(options: create.Options = {}): Cells {
     cell.wake?.()
   }
 
-  const report = (cell: Cell): Report => {
+  const report = (cell: Cell, since: number): Report => {
     const status = cell.done ?? 'running'
     if (status !== 'running') cells.delete(cell.id)
 
@@ -122,14 +120,18 @@ export function create(options: create.Options = {}): Cells {
       notifications: cell.notifications.splice(0),
       status,
       truncated: limited.truncated,
-      wall_ms: performance.now() - cell.started,
+      wall_ms: performance.now() - since,
     }
   }
 
-  const settled = async (cell: Cell, yieldMs: number): Promise<Report> => {
+  const settled = async (
+    cell: Cell,
+    timing: { since: number; yieldMs: number },
+  ): Promise<Report> => {
+    const { since, yieldMs } = timing
     if (cell.done || cell.yielded) {
       cell.yielded = false
-      return report(cell)
+      return report(cell, since)
     }
 
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -140,7 +142,7 @@ export function create(options: create.Options = {}): Cells {
     if (timer !== undefined) clearTimeout(timer)
     cell.wake = undefined
     cell.yielded = false
-    return report(cell)
+    return report(cell, since)
   }
 
   const call = (cell: Cell, request: { host: boolean; input: unknown; name: string }) => {
@@ -314,11 +316,11 @@ export function create(options: create.Options = {}): Cells {
   const execute = async (request: Request, id: number): Promise<unknown> => {
     switch (request.op) {
       case 'host_cell_exec': {
+        const since = performance.now()
         const cell = ensure(Number(request.cell))
         cell.session = String(request.session_id)
-        cell.started = performance.now()
         const yieldMs = start(cell, request) ?? Number(request.yield_ms)
-        return settled(cell, yieldMs)
+        return settled(cell, { since, yieldMs })
       }
       case 'host_cell_next': {
         const cell = cells.get(Number(request.cell))
@@ -343,6 +345,7 @@ export function create(options: create.Options = {}): Cells {
         return null
       }
       case 'host_cell_wait': {
+        const since = performance.now()
         const cell = cells.get(Number(request.cell))
         if (!cell) throw new Error('exec cell ' + String(request.cell) + ' is not running')
         if (typeof request.max_tokens === 'number') cell.maxTokens = request.max_tokens
@@ -350,7 +353,7 @@ export function create(options: create.Options = {}): Cells {
           cell.output.push({ text: 'The cell was terminated.', type: 'input_text' })
           finish(cell, 'failed')
         }
-        return settled(cell, Number(request.yield_ms))
+        return settled(cell, { since, yieldMs: Number(request.yield_ms) })
       }
       case 'host_cell_cancel': {
         for (const cell of [...cells.values()])

@@ -29,7 +29,6 @@ import {
   recoveryDelayMs,
   remoteMaxFrameBytes,
   remoteTimeoutMs,
-  waitUntilHardCapMs,
   waitUntilSliceMs,
 } from './internal/SessionOptions.ts'
 import type * as Plans from './Plans.ts'
@@ -312,40 +311,6 @@ function isFatalHandFailure(failure: string): boolean {
   return /max_frame_bytes|JSON text frames|deadline elapsed|refused|session deleted/i.test(failure)
 }
 
-function eventsShowProgress(events: readonly Contracts.LoggedEvent[]): boolean {
-  for (const entry of events) {
-    const raw = entry.event
-    let outer: Record<string, unknown> | undefined
-    if (typeof raw === 'string') {
-      try {
-        const parsed = JSON.parse(raw) as unknown
-        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
-      } catch {
-        continue
-      }
-    } else if (raw && typeof raw === 'object') {
-      outer = raw as Record<string, unknown>
-    }
-    if (!outer) continue
-    const inner =
-      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
-        ? (outer.event as Record<string, unknown>)
-        : outer
-    const type = inner.type
-    if (type === 'turn.completed' || type === 'assistant.message') return true
-    if (type === 'model.call.completed') {
-      const payload = inner.payload as { usage?: { output_tokens?: unknown } } | undefined
-      if (typeof payload?.usage?.output_tokens === 'number' && payload.usage.output_tokens > 0)
-        return true
-    }
-    if (type === 'tool.result') {
-      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
-      if (!text.includes('interrupted by a host crash')) return true
-    }
-  }
-  return false
-}
-
 function runtimeOf(catalog: string | undefined): string | undefined {
   if (!catalog) return undefined
   try {
@@ -526,13 +491,7 @@ export function compose<E extends Env>(
   const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
   const effectiveRemoteTimeoutMs = options.remoteTimeoutMs ?? remoteTimeoutMs
   const recoverSliceMs = options.recoverSliceMs ?? options.backgroundSliceMs ?? waitUntilSliceMs
-  const recoverHardCapMs =
-    options.recoverHardCapMs ??
-    (options.recoverSliceMs !== undefined
-      ? Math.max(recoverSliceMs + 50, Math.min(recoverSliceMs + 60_000, recoverSliceMs * 2))
-      : options.backgroundSliceMs !== undefined
-        ? Math.max(recoverSliceMs + 50, recoverSliceMs * 4)
-        : waitUntilHardCapMs)
+  const recoverHardCapMs = options.recoverHardCapMs
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
@@ -904,6 +863,12 @@ export function compose<E extends Env>(
       this.leaseActiveAt = null
       this.leaseRequestId = null
       if (this.deleted) return
+      if (this.hasRows('pending_steers', ownerScope)) {
+        this.metadata.set('recovery_handoff', '1')
+        if (typeof this.alarmAt !== 'number')
+          await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+        return
+      }
       this.alarmAt = null
       await this.ctx.storage.deleteAlarm()
     }
@@ -920,8 +885,9 @@ export function compose<E extends Env>(
       const ids = new Set<string>()
       const activeId =
         this.metadata.get('active_request_id') ?? this.leaseRequestId ?? this.lastActiveRequestId
-      if (activeId) ids.add(activeId)
+      if (activeId && this.readTurnReport(ownerScope, activeId) === undefined) ids.add(activeId)
       for (const pending of this.pendingTurns(ownerScope)) ids.add(pending.request_id)
+      for (const steer of this.pendingSteers(ownerScope)) ids.add(steer.request_id)
       const childRaw = this.metadata.get('child')
       const childTurnRaw = this.metadata.get('child_turn')
       let childInfo: { parent?: string; spec?: { session_id?: string } } | undefined
@@ -961,6 +927,8 @@ export function compose<E extends Env>(
         }
         if (this.tables.has('pending_turns'))
           this.ctx.storage.sql.exec('DELETE FROM pending_turns WHERE scope = ?', ownerScope)
+        if (this.tables.has('pending_steers'))
+          this.ctx.storage.sql.exec('DELETE FROM pending_steers WHERE scope = ?', ownerScope)
         this.metadata.delete('recovery_failures')
         this.metadata.delete('recovery_handoff')
         this.metadata.delete('active_request_id')
@@ -1252,7 +1220,7 @@ export function compose<E extends Env>(
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       if (request.published?.length) {
-        if (eventsShowProgress(request.published)) this.metadata.delete('recovery_failures')
+        if (Lease.progressed(request.published)) this.metadata.delete('recovery_failures')
         this.published(request.scope, request.published, request.published_bytes ?? [])
       }
       if (request.live?.length) this.lived(request.scope, request.live)
@@ -1266,6 +1234,7 @@ export function compose<E extends Env>(
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch <= 0) return { accepted: false, running: false }
+      if (this.alarmAt === undefined) this.alarmAt = await this.ctx.storage.getAlarm()
       const id = this.ctx.storage.transactionSync(() => {
         this.ensureTable('pending_steers')
         this.ctx.storage.sql.exec(
@@ -1280,6 +1249,13 @@ export function compose<E extends Env>(
           .one()
         return Number(row.id)
       })
+      if (!this.recovering && !this.isLeaseActive()) {
+        const target = Date.now() + effectiveRecoveryDelayMs
+        if (this.alarmAt === null || this.alarmAt > target) {
+          this.metadata.set('recovery_handoff', '1')
+          await this.writeAlarm(target)
+        }
+      }
       return { accepted: true, id, running: true }
     }
 
@@ -1696,7 +1672,6 @@ export function compose<E extends Env>(
      * request id still queued in pending_turns.
      */
     async readOpen(request: {
-      events?: { after: number; limit: number; max_bytes: number } | undefined
       request_id?: string | undefined
       scope: string
       skip_read_ahead?: boolean | undefined
@@ -1719,26 +1694,24 @@ export function compose<E extends Env>(
       if (queued) return meta
       if (
         request.request_id !== undefined &&
+        this.tables.has('pending_steers') &&
+        this.ctx.storage.sql
+          .exec(
+            'SELECT 1 FROM pending_steers WHERE scope = ? AND request_id = ? LIMIT 1',
+            request.scope,
+            request.request_id,
+          )
+          .toArray().length > 0
+      )
+        return { ...meta, pending_steer: true }
+      if (
+        request.request_id !== undefined &&
         ((this.isLeaseActive() && this.leaseRequestId === request.request_id) ||
           (this.recovering && this.lastActiveRequestId === request.request_id))
       ) {
         return {
           ...meta,
           active_running: true,
-          ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
-        }
-      }
-      if (request.events !== undefined && request.scope === ownerScope) {
-        const recent = this.eventHub.recentPage(
-          request.events.after,
-          request.events.limit,
-          request.events.max_bytes,
-        )
-        if (recent !== undefined) {
-          return {
-            ...meta,
-            recent_events: recent,
-          }
         }
       }
       if (request.skip_read_ahead || !meta.has_gates || meta.session_id === undefined) return meta
@@ -2699,10 +2672,14 @@ export function compose<E extends Env>(
       )
     }
 
-    private hasRows(table: string): boolean {
+    private hasRows(table: string, scope?: string): boolean {
       if (!this.tables.has(table)) return false
-      const found = this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).raw().next()
-      return !found.done
+      const sql = this.ctx.storage.sql
+      const rows =
+        scope === undefined
+          ? sql.exec(`SELECT 1 FROM ${table} LIMIT 1`)
+          : sql.exec(`SELECT 1 FROM ${table} WHERE scope = ? LIMIT 1`, scope)
+      return !rows.raw().next().done
     }
 
     private indexHand(
@@ -3568,10 +3545,10 @@ export function compose<E extends Env>(
           if (workDone || sliceAbort.signal.aborted) return
           sliceAbort.abort(new Error(reason))
         }
-        const workerHardCap = setTimeout(
-          () => abortSlice('recover worker hard cap'),
-          recoverHardCapMs,
-        )
+        const workerHardCap =
+          recoverHardCapMs === undefined
+            ? undefined
+            : setTimeout(() => abortSlice('recover worker hard cap'), recoverHardCapMs)
         const work = async (): Promise<'busy' | 'done' | 'failed'> => {
           let state: 'busy' | 'done' | 'failed' = 'done'
           try {
@@ -3608,26 +3585,43 @@ export function compose<E extends Env>(
               .catch(() => undefined)
           } finally {
             workDone = true
-            clearTimeout(workerHardCap)
+            if (workerHardCap !== undefined) clearTimeout(workerHardCap)
             admitted.reservation?.release()
             if (state === 'failed' || sliceAbort.signal.aborted)
               await runner.evict(claimed.call.account, claimed.call.name)
           }
           return state
         }
-        if (ctx) {
-          ctx.waitUntil(work())
-          return json({ admitted: true, dispatched: true }, 202)
-        }
-        const state = await work()
-        return json(
-          {
-            ...(state === 'busy' && !sliceAbort.signal.aborted ? { busy_active: true } : {}),
-            dispatched: true,
-            state,
+        const stream = new ReadableStream<Uint8Array>({
+          cancel() {
+            abortSlice('recover response cancelled')
           },
-          200,
-        )
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('\n'))
+            try {
+              const state = await work()
+              if (sliceAbort.signal.aborted) {
+                controller.close()
+                return
+              }
+              controller.enqueue(
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    ...(state === 'busy' ? { busy_active: true } : {}),
+                    dispatched: true,
+                    state,
+                  }),
+                ),
+              )
+              controller.close()
+            } catch (error) {
+              controller.error(error)
+            }
+          },
+        })
+        return new Response(stream, {
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        })
       }
       if (claimed.action === 'turn') {
         return runner.handleTurn(
@@ -3870,6 +3864,16 @@ export declare namespace create {
   >
 
   type Options<E extends Env> = {
+    loopGuard?(
+      call: { authority: SessionAuthority; grant: unknown; invocation: Contracts.GuardInvocation },
+      env: E,
+      signal: AbortSignal,
+    ): Promise<Contracts.GuardDecision>
+    beforeModelDispatch?(
+      call: { dispatch: ModelDispatch; grant: unknown },
+      env: E,
+      signal: AbortSignal,
+    ): Promise<void>
     active?(account: string, grant: unknown, env: E): Promise<boolean> | boolean
     activeCacheMs?: number
     authenticate(

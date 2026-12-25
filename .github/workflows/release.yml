@@ -57,7 +57,7 @@ jobs:
           path: nanocodex
           persist-credentials: false
           ref: ${{ steps.plan.outputs.sdk }}
-          repository: nanocodexyz/nanocode
+          repository: ${{ github.repository_owner }}/nanocode
 
       - if: steps.plan.outputs.release == 'true' && steps.plan.outputs.wasm == 'true'
         working-directory: nanocode-ts

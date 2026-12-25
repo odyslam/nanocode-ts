@@ -198,6 +198,34 @@ export declare namespace put {
   type ReturnType = Stale | { kind: 'stored' }
 }
 
+export function progressed(events: readonly Contracts.LoggedEvent[]): boolean {
+  for (const entry of events) {
+    const raw = entry.event
+    let outer: Record<string, unknown> | undefined
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
+      } catch {
+        continue
+      }
+    } else if (raw && typeof raw === 'object') {
+      outer = raw as Record<string, unknown>
+    }
+    if (!outer) continue
+    const inner =
+      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+        ? (outer.event as Record<string, unknown>)
+        : outer
+    if (inner.type === 'turn.completed') return true
+    if (inner.type === 'tool.result') {
+      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
+      if (!text.includes('interrupted by a host crash')) return true
+    }
+  }
+  return false
+}
+
 export type SqlError = {
   bytes?: number | undefined
   kind: 'error'

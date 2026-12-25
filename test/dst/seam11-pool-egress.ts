@@ -254,12 +254,14 @@ export async function runSeam11(seed: number): Promise<SeamResult> {
     }).state
     ops += 1
   }
-  const baseCosts = baseSubjects.map((s) => fairState.entries[Pool.planKey(s)]?.costMicro ?? 0)
+  const baseCosts = baseSubjects.map(
+    (s) => fairState.entries[Pool.planKey(s, 'claude')]?.costMicro ?? 0,
+  )
   assert.ok(
     Math.max(...baseCosts) - Math.min(...baseCosts) <= heavyMicro * 2,
     'cumulative cost disparity must stay bounded: ' + JSON.stringify(baseCosts),
   )
-  const lateEntry = fairState.entries[Pool.planKey(lateSubject)]
+  const lateEntry = fairState.entries[Pool.planKey(lateSubject, 'claude')]
   assert.ok(lateEntry && lateEntry.calls >= 2, 'late joiner must receive fair share immediately')
 
   let failState = Pool.emptyState()
@@ -346,8 +348,12 @@ export async function runSeam11(seed: number): Promise<SeamResult> {
   assert.ok(crossBody && Array.isArray((crossBody as Record<string, unknown>)['input']))
   assert.ok(translatedText.includes('cross-ok'), 'translated stream must carry text_delta')
   assert.ok(translatedText.includes('tool_use'), 'translated stream must carry tool_use blocks')
-  assert.ok(Pool.restingUntil(failState, { key: Pool.planKey('rider:fail-429'), now }) !== null)
-  assert.ok(Pool.restingUntil(failState, { key: Pool.planKey('rider:fail-401'), now }) !== null)
+  assert.ok(
+    Pool.restingUntil(failState, { key: Pool.planKey('rider:fail-429', 'claude'), now }) !== null,
+  )
+  assert.ok(
+    Pool.restingUntil(failState, { key: Pool.planKey('rider:fail-401', 'claude'), now }) !== null,
+  )
 
   let cum = 0n
   let dep = 0n

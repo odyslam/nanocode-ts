@@ -5,6 +5,7 @@ import * as ServerEvents from '../client/ServerEvents.ts'
 import type * as Transcript from '../client/Transcript.ts'
 import * as ClientTransport from '../client/Transport.ts'
 import type * as Contracts from '../Contracts.ts'
+import * as Usage from '../internal/Usage.ts'
 
 export type Session = {
   cursor?: number
@@ -282,7 +283,7 @@ export function create(options: create.Options): create.ReturnType {
       const body = JSON.stringify({
         request_id: requestId,
         prompt: ClientTransport.prompt(prompt, { attachments }),
-        ...(images(attachments).length ? { images: images(attachments) } : {}),
+        ...inline(attachments),
         provider: model.provider,
         model: model.model,
         ...(model.thinking ? { thinking: model.thinking } : {}),
@@ -310,8 +311,15 @@ export function create(options: create.Options): create.ReturnType {
     }
   }
 
-  const images = (attachments: readonly ClientTransport.Attachment[]) =>
-    attachments.filter((item) => item.type.startsWith('image/')).map((item) => item.path)
+  const inline = (attachments: readonly ClientTransport.Attachment[]) => {
+    const images = attachments
+      .filter((item) => item.type.startsWith('image/'))
+      .map((item) => item.path)
+    const files = attachments
+      .filter((item) => item.type === 'application/pdf')
+      .map((item) => item.path)
+    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+  }
 
   const failure = async (response: Response) => {
     const body = await response.text()
@@ -451,23 +459,23 @@ export function create(options: create.Options): create.ReturnType {
         if (!state.id) return []
         return (
           (await control('subagents', options.signal ? { signal: options.signal } : {})) as {
-            agents: Contracts.AgentDirectoryEntry[]
+            agents: Usage.AgentDirectoryEntry[]
           }
-        ).agents
+        ).agents.map(Usage.agent)
       },
       async close(id) {
         return (
           (await control(`subagents/${id}/close`, { method: 'POST' })) as {
-            agents: Contracts.AgentSummary[]
+            agents: Usage.AgentSummary[]
           }
-        ).agents
+        ).agents.map(Usage.agent)
       },
       async interrupt(id) {
         return (
           (await control(`subagents/${id}/interrupt`, { method: 'POST' })) as {
-            agents: Contracts.AgentSummary[]
+            agents: Usage.AgentSummary[]
           }
-        ).agents
+        ).agents.map(Usage.agent)
       },
       async sendUserMessage(id, options) {
         return (await control(`subagents/${id}/messages`, {
